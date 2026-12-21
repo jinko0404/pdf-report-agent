@@ -10,6 +10,8 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi",
     "uvicorn",
+    "psycopg[binary]>=3.2,<4",
+    "python-dotenv>=1,<2",
 ]
 
 [project.optional-dependencies]
@@ -19,4 +21,4 @@ test = ["httpx", "pytest"]
 include = ["app", "app.*"]
 
 [tool.setuptools.package-data]
-app = ["static/*.html"]
+app = ["static/*.html", "storage/migrations/*.sql"]
