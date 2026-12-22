@@ -11,6 +11,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.documents.indexing import build_index
+from app.documents.vector_index import index_embeddings
 from app.storage.database import connect_database
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def _publish_version(conn, directory: Path, report_id: str, base: int | None, dr
             VALUES (%s, %s, %s, %s, %s)
             """, (report_id, revision, f"reports/{report_id}/{filename}", sha256(encoded).hexdigest(), document["page_count"]))
         counts = build_index(conn, report_id, revision, document)
+        counts["embeddings"] = index_embeddings(conn, report_id, revision)
         for query in (
             "DELETE FROM report_agent.chunks WHERE report_id = %s AND revision <> %s",
             "DELETE FROM report_agent.metric_cells WHERE report_id = %s AND revision <> %s",
