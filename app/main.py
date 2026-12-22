@@ -4,12 +4,14 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.reports import router as reports_router
 from app.storage.database import database_is_ready
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title="Personal Report Agent")
+app.include_router(reports_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
