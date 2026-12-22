@@ -15,6 +15,8 @@ dependencies = [
     "pypdf>=6,<7",
     "pdfplumber>=0.11,<0.12",
     "python-multipart>=0.0.22,<1",
+    "pgvector>=0.4,<1",
+    "sentence-transformers>=5,<7",
 ]
 
 [project.optional-dependencies]
