@@ -1,0 +1,155 @@
+from typing import Literal
+from uuid import uuid4
+
+import psycopg
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from openai import APITimeoutError
+from pydantic import BaseModel, Field
+
+from app.agent.model import AgentConfigurationError
+from app.agent.runtime import run_report_agent
+from app.agent.sessions import create_session, get_session
+from app.storage.database import connect_database
+
+router = APIRouter(prefix="/api")
+
+
+class MessageRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000, pattern=r"\S")
+    scope_mode: Literal["all", "selected"] | None = None
+    report_ids: list[str] | None = Field(default=None, max_length=100)
+
+
+def _error(status: int, request_id: str, code: str, stage: str, message: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={
+        "request_id": request_id,
+        "error": {
+            "code": code,
+            "stage": stage,
+            "message": message,
+            "retryable": status in {502, 503, 504},
+        },
+    })
+
+
+def _active_versions(report_ids: list[str]) -> dict[str, int]:
+    if not report_ids:
+        return {}
+    with connect_database() as conn:
+        rows = conn.execute("""
+            SELECT report_id, active_revision
+            FROM report_agent.reports
+            WHERE report_id = ANY(%s::text[])
+              AND state <> 'deleting' AND active_revision IS NOT NULL
+            """, (report_ids,)).fetchall()
+    return {report_id: revision for report_id, revision in rows}
+
+
+def _current_sources(sources: list[dict]) -> bool:
+    expected = {source["report_id"]: source["revision"] for source in sources}
+    if not expected:
+        return True
+    return _active_versions(list(expected)) == expected
+
+
+def _scope_versions(mode: str, report_ids: list[str] | None, sources: list[dict], selected_versions: dict[str, int]) -> dict:
+    if mode == "selected":
+        versions = selected_versions
+        used_ids = report_ids or []
+    else:
+        versions = {source["report_id"]: source["revision"] for source in sources}
+        used_ids = list(versions)
+    return {
+        "scope_mode": mode,
+        "report_ids": used_ids,
+        "report_versions": [
+            {"report_id": report_id, "revision": revision}
+            for report_id, revision in versions.items()
+        ],
+    }
+
+
+def _needs_selection(request_id: str, report_ids: list[str] | None) -> dict:
+    return {
+        "request_id": request_id,
+        "status": "needs_clarification",
+        "scope": {"scope_mode": "selected", "report_ids": report_ids or [], "report_versions": []},
+        "answer": "선택 범위에서 현재 확인할 수 있는 확정 보고서를 찾지 못했습니다. 문서 범위를 다시 선택해 주세요.",
+        "claims": [],
+        "sources": [],
+        "calculations": [],
+        "summary_coverage": None,
+    }
+
+
+@router.post("/sessions", status_code=201)
+def create_conversation() -> dict:
+    session = create_session()
+    return {"session_id": session.session_id, "scope_mode": session.scope_mode}
+
+
+@router.post("/sessions/{session_id}/messages", response_model=None)
+def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
+    request_id = uuid4().hex
+    session = get_session(session_id)
+    if session is None:
+        return _error(404, request_id, "SESSION_NOT_FOUND", "session_lookup", "대화를 찾을 수 없습니다.")
+    if body.scope_mode == "all" and body.report_ids:
+        return _error(422, request_id, "INVALID_REQUEST", "request_validation", "전체 문서 범위에는 report_ids를 함께 지정할 수 없습니다.")
+
+    with session.lock:
+        if body.scope_mode == "all":
+            session.scope_mode, session.report_ids = "all", None
+        elif body.scope_mode == "selected":
+            if session.scope_mode != "selected" and body.report_ids is None:
+                session.report_ids = []
+            session.scope_mode = "selected"
+            if body.report_ids is not None:
+                session.report_ids = list(dict.fromkeys(body.report_ids))
+        elif body.report_ids is not None:
+            session.scope_mode = "selected"
+            session.report_ids = list(dict.fromkeys(body.report_ids))
+
+        selected_versions: dict[str, int] = {}
+        if session.scope_mode == "selected":
+            try:
+                selected_versions = _active_versions(session.report_ids or [])
+            except psycopg.Error:
+                return _error(503, request_id, "STORAGE_UNAVAILABLE", "scope_lookup", "문서 범위를 확인할 수 없습니다.")
+            if not session.report_ids or set(selected_versions) != set(session.report_ids):
+                return _needs_selection(request_id, session.report_ids)
+
+        try:
+            reply = run_report_agent(body.question, session.history, session.report_ids)
+        except AgentConfigurationError:
+            return _error(502, request_id, "MODEL_FAILED", "agent_configuration", "AI 에이전트 설정을 확인할 수 없습니다.")
+        except (APITimeoutError, TimeoutError):
+            return _error(504, request_id, "MODEL_TIMEOUT", "model_call", "모델 응답 시간이 초과되었습니다.")
+        except psycopg.Error:
+            return _error(503, request_id, "STORAGE_UNAVAILABLE", "search", "검색 저장소를 사용할 수 없습니다.")
+        except Exception as exc:
+            if isinstance(exc.__cause__, APITimeoutError):
+                return _error(504, request_id, "MODEL_TIMEOUT", "model_call", "모델 응답 시간이 초과되었습니다.")
+            return _error(502, request_id, "MODEL_FAILED", "agent", "AI 에이전트 요청을 처리하지 못했습니다.")
+
+        try:
+            if session.scope_mode == "selected" and _active_versions(session.report_ids or []) != selected_versions:
+                return _error(409, request_id, "REVISION_CONFLICT", "source_validation", "응답 생성 중 선택 문서의 버전이 바뀌었습니다. 다시 질문해 주세요.")
+            if not _current_sources(reply.sources):
+                return _error(409, request_id, "REVISION_CONFLICT", "source_validation", "응답 생성 중 근거 문서의 버전이 바뀌었습니다. 다시 질문해 주세요.")
+        except psycopg.Error:
+            return _error(503, request_id, "STORAGE_UNAVAILABLE", "source_validation", "답변 근거의 버전을 확인할 수 없습니다.")
+
+        session.history = reply.history
+        scope = _scope_versions(session.scope_mode, session.report_ids, reply.sources, selected_versions)
+        return {
+            "request_id": request_id,
+            "status": reply.status,
+            "scope": scope,
+            "answer": reply.answer,
+            "claims": reply.claims,
+            "sources": reply.sources,
+            "calculations": [],
+            "summary_coverage": None,
+        }
