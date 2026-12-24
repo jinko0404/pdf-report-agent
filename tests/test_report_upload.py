@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 
 import psycopg
@@ -12,18 +11,18 @@ from app.main import app
 SAMPLE = Path(__file__).resolve().parents[1] / "data" / "CJ_2025_Q3_경영실적.pdf"
 
 
+class RedactedTestDsn(str):
+    def __repr__(self):
+        return "<redacted PostgreSQL test DSN>"
+
+
 @pytest.fixture
-def client(monkeypatch, tmp_path):
-    test_dsn = os.environ.get("REPORT_TEST_DATABASE_URL")
-    if not test_dsn:
-        pytest.skip("Set REPORT_TEST_DATABASE_URL to a disposable PostgreSQL database.")
-    with psycopg.connect(test_dsn) as db:
-        name = db.execute("SELECT current_database()").fetchone()[0]
-        assert name.startswith("report_agent_test_"), "Expected a disposable test database."
+def client(monkeypatch, tmp_path, report_test_database_url):
+    test_dsn = report_test_database_url
     monkeypatch.setenv("DATABASE_URL", test_dsn)
     monkeypatch.setenv("REPORT_STORAGE_ROOT", str(tmp_path))
     with TestClient(app) as http:
-        yield http, tmp_path, test_dsn
+        yield http, tmp_path, RedactedTestDsn(test_dsn)
 
 
 def upload(client, content, name="report.pdf"):
@@ -144,3 +143,61 @@ def test_confirmation_indexes_draft_and_serves_pdf(client):
             "SELECT count(*) FROM report_agent.chunks WHERE report_id=%s AND revision=1",
             (report_id,),
         ).fetchone() == (job["result"]["chunks"],)
+
+
+def test_hybrid_search_ranks_sources_respects_empty_scope_and_falls_back(client, monkeypatch):
+    import app.documents.search as document_search
+    from app.documents.embeddings import EmbeddingUnavailable
+
+    http, _, dsn = client
+    accepted = upload(http, SAMPLE.read_bytes() + b"\n\n\n")
+    assert accepted.status_code == 202
+    report_id = accepted.json()["report_id"]
+    report_url = f"/api/reports/{report_id}"
+    draft = http.get(report_url, params={"view": "draft"}).json()
+    indexed = http.post(report_url + "/confirm", json={
+        "base_revision": draft["base_revision"],
+        "draft_revision": draft["draft_revision"],
+    })
+    assert indexed.status_code == 202
+    job = http.get(f"/api/jobs/{indexed.json()['job_id']}").json()
+    assert job["state"] == "completed", job
+
+    with psycopg.connect(dsn) as db:
+        total, vectors, versions = db.execute("""
+            SELECT count(*), count(embedding), count(embedding_version)
+            FROM report_agent.chunks WHERE report_id=%s AND revision=1
+            """, (report_id,)).fetchone()
+    assert total > 0
+    assert vectors == versions == total
+
+    query = "2025년 3분기 영업이익"
+    hybrid = http.post("/api/search", json={
+        "query": query, "report_ids": [report_id], "limit": 5,
+    })
+    assert hybrid.status_code == 200, hybrid.text
+    hybrid_body = hybrid.json()
+    assert hybrid_body["search_mode"] == "hybrid", hybrid_body
+    assert hybrid_body["degraded"] is False
+    assert hybrid_body["pages"]
+    assert all(page["report_id"] == report_id for page in hybrid_body["pages"])
+    assert all(page["source"] and page["pdf_url"].startswith("/api/reports/") for page in hybrid_body["pages"])
+    assert len({(page["report_id"], page["page"]) for page in hybrid_body["pages"]}) == len(hybrid_body["pages"])
+
+    empty_scope = http.post("/api/search", json={"query": query, "report_ids": [], "limit": 5})
+    assert empty_scope.status_code == 200, empty_scope.text
+    assert empty_scope.json()["pages"] == []
+    assert empty_scope.json()["reports"] == []
+
+    def unavailable(*args, **kwargs):
+        raise EmbeddingUnavailable("test encoder failure")
+
+    monkeypatch.setattr(document_search, "embed", unavailable)
+    fallback = http.post("/api/search", json={
+        "query": query, "report_ids": [report_id], "limit": 5,
+    })
+    assert fallback.status_code == 200, fallback.text
+    fallback_body = fallback.json()
+    assert fallback_body["search_mode"] == "keyword", fallback_body
+    assert fallback_body["degraded"] is True
+    assert fallback_body["pages"]
