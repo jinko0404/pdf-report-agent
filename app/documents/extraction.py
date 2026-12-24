@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 import pdfplumber
 from pypdf import PdfReader
 
+from app.documents.metrics import enrich_document
+
 PERIOD = re.compile(r"(?:\d{2,4}\.[1-4]Q|[1-4]Q\d{2,4}|\d{4})", re.IGNORECASE)
 NUMBER_OR_DASH = re.compile(r"(?:[+\-−]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:%p?|%P)?|[-–—−])")
 DASHES = {"-", "–", "—", "−"}
@@ -66,7 +68,7 @@ def _extract_tables(page, page_number: int) -> list[dict]:
                 display = raw.strip() if raw and raw.strip() else None
                 method = "table"
                 header = headers[col_index]
-                if display is None and row_index and col_index and values[0] and header and PERIOD.fullmatch(header.strip()):
+                if display is None and row_index and col_index and values[0] and header and (PERIOD.fullmatch(header.strip()) or header.strip().lower() in {"yoy", "qoq"}):
                     header_box = table.rows[0].cells[col_index]
                     if header_box is not None:
                         candidate_bounds = (header_box[0], row.bbox[1], header_box[2], row.bbox[3])
@@ -113,8 +115,10 @@ def extract_document(original: Path, report_id: str) -> dict:
             {"page": number, "text": text, "tables": _extract_tables(page, number)}
             for number, (page, text) in enumerate(zip(pdf.pages, texts, strict=True), 1)
         ]
+    metadata = _metadata(texts[0])
+    enrich_document(metadata, pages)
     return {
-        "schema_version": 1, "report_id": report_id, "metadata": _metadata(texts[0]),
+        "schema_version": 2, "report_id": report_id, "metadata": metadata,
         "page_count": len(pages), "pages": pages, "summary": None,
     }
 
