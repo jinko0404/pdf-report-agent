@@ -1,6 +1,6 @@
 # PDF 보고서 분석 AI 에이전트 상세 데이터베이스·API 설계서
 
-**초안 v0.4** · 기준 [프로젝트 정의서 v0.4](./01-프로젝트-정의서.md) · [요구사항 정의서 v0.4](./02-요구사항-정의서.md) · [아키텍처 설계서 v0.4](./03-아키텍처-설계서.md) · [테스트 계획서 v0.4](./04-테스트-계획서.md)
+**초안 v0.5** · 기준 [프로젝트 정의서 v0.4](./01-프로젝트-정의서.md) · [요구사항 정의서 v0.4](./02-요구사항-정의서.md) · [아키텍처 설계서 v0.5](./03-아키텍처-설계서.md) · [테스트 계획서 v0.4](./04-테스트-계획서.md)
 
 ## 1. 저장 경계
 
@@ -39,7 +39,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 | --- | --- | --- |
 | `reports` | PK `report_id text`. `sha256 text`, `title text`, `keywords jsonb`, `issuer text`, `report_period text`, `published_at text`, `published_precision text`, `active_revision integer`, `draft_revision integer`, `state text`, `reviewed boolean`, 생성·수정 시각 | 해시 유일. `keywords`는 확정 버전의 문자열 배열이다. 데이터 정밀도를 보존하도록 발표일은 텍스트로 둔다. 최초 확정 전 `active_revision`은 NULL. 목록용 `(report_period, state)` 및 발표 시점 B-tree 인덱스. |
 | `report_versions` | PK `(report_id, revision)`. `json_path text`, `json_sha256 text`, `page_count integer`, `created_at timestamptz` | 문서 FK. `reports.active_revision`은 NULL 또는 같은 문서의 확정 버전을 가리킨다. |
-| `metric_cells` | PK `(report_id, revision, page, table_id, cell_id)`. 회사·부문·집계·지표·기간·열 역할·행과 열 제목·단위·원문 값·상태는 `text`. `excluded_entities jsonb`, `normalized_value numeric` | 버전 FK. `(company, segment, metric_key, data_period, scope, period_type)` B-tree. 제외 법인은 조회 후보에서 확인한다. |
+| `metric_cells` | PK `(report_id, revision, page, table_id, cell_id)`. 헤더 행과 행 제목 열을 제외한 데이터 셀 단위로 회사·부문·집계·지표·기간·열 역할·행과 열 제목·단위·원문 값·상태를 저장한다. `excluded_entities jsonb`, `normalized_value numeric` | 버전 FK. `(company, segment, metric_key, data_period, scope, period_type)` B-tree. 미확인 값은 SQL NULL이며 비교 후보에만 포함한다. |
 | `chunks` | PK `chunk_id`. `report_id`, `revision`, `page`, `kind`, `text`, `source_refs jsonb`, `index_version text`, `embedding vector(D)` | 버전 FK. `(report_id, revision, page)` B-tree. `kind`는 `paragraph` 또는 `table_row`. `D`는 선정한 모델의 차원으로 초기 마이그레이션에 명시한다. 임베딩을 생성하지 못한 행은 NULL로 표시한다. |
 | `chunk_periods` | PK `(chunk_id, data_period, period_type)` | 검색 단위 FK. 표 셀 또는 근거가 명확한 본문 청크의 기간·유형 조합을 펼친다. 본문 기간을 특정하지 못하면 행을 만들지 않는다. `(data_period, period_type, chunk_id)` B-tree. |
 | `jobs` | PK `job_id`. 최초 `request_id`, `kind`, `report_id`, `target_revision`, `state`, `stage`, `progress jsonb`, `result jsonb`, `error jsonb`, 생성·시작·완료 시각, 이전 작업 ID | MVP에는 등록·색인과 그 재시도만 저장한다. 삭제에 연동하지 않으며 결과에는 작업 상태·문서 식별자만 담는다. |
@@ -47,7 +47,11 @@ CREATE EXTENSION IF NOT EXISTS vector;
 버전·셀·검색 단위·검색 기간은 상위 레코드 삭제에 연동한다. `jobs`는 등록·색인의 진단에 사용하므로 문서 삭제에 연동하지 않는다. `job_report_refs`와 비동기 요약의 세션·참조 버전은 Phase 5에서 추가한다. 요약 후보는 동기 응답으로 반환하고, 채택한 요약만 버전별 JSON에 저장한다.
 
 `index_version`과 실행 설정에 임베딩 모델 ID·버전·차원과 분할 설정을 기록한다. 영벡터와 차원이 불일치한 벡터는 의미 검색에 사용하지 않는다. 검색 구성 변경 시 검색을 일시 중지하고 전체 검색 단위를 재생성한다. 차원 변경 시 벡터 열 마이그레이션을 적용한다. 한 실행에서 여러 모델의 벡터가 섞이지 않도록 쿼리에 현재 `index_version`을 적용한다.
-`metric_cells.normalized_value`는 PostgreSQL `numeric`이다. Psycopg에서 Python `Decimal`로 읽고 JSON 및 API에서는 정밀도를 보존한 십진 문자열로 직렬화한다. 실제 0은 `0`으로 저장한다. `not_provided`와 `needs_review`는 SQL NULL이고 `status=valid` 셀만 자동 계산에 사용한다. `excluded_entities`는 표준명 중복 제거·정렬 후 `jsonb` 배열로 저장하며, 확인되지 않은 값은 SQL NULL로 둔다. 제외 조건이 질문에 없으면 여러 집계 기준을 후보에 포함하고, 계산 전 제외 목록을 맞춘다. 회사 전체의 `segment`는 SQL NULL이며 `segment IS NOT DISTINCT FROM %(segment)s`로 조회한다. `column_role`과 `metric_key`는 아키텍처 설계서 4.3절을 따른다.
+`metric_cells.normalized_value`는 PostgreSQL `numeric`이다. Psycopg에서 Python `Decimal`로 읽고 JSON 및 API에서는 정밀도를 보존한 십진 문자열로 직렬화한다. 실제 0은 `0`으로 저장한다. `not_provided`와 `needs_review`는 SQL NULL이고 `status=valid` 셀만 자동 계산에 사용한다. `status=valid`는 회사, 지표, 연결·별도 범위, 단위, 명시적으로 확인한 제외 법인 목록, 기간, 비교 열 역할과 숫자 표시값이 확인된 경우에만 허용한다. `excluded_entities`는 표준명 중복 제거·정렬 후 `jsonb` 배열로 저장하며, 확인되지 않은 값은 SQL NULL로 둔다. 제외 조건이 질문에 없으면 여러 집계 기준을 후보에 포함하고, 계산 전 제외 목록을 맞춘다. 회사 전체의 `segment`는 SQL NULL이며 `segment IS NOT DISTINCT FROM %(segment)s`로 조회한다. `column_role`과 `metric_key`는 아키텍처 설계서 4.3절을 따른다.
+
+기간 열은 `24.3Q`를 `2024-Q3`로 정규화한다. 단독 연도 열은 보고서 분기가 1~3분기이고 같은 연도면 `ytd`, 4분기 보고서의 같은 연도면 `annual`이다. 전년도의 단독 연도는 `annual`이다. 열 역할은 당기·전년 동기·전 분기·YoY·QoQ를 판정하고 나머지는 `other` 또는 `unknown`으로 둔다.
+
+RPT-005·009·010을 실제 PostgreSQL에 등록하고 색인해 저장 필드별 채움 건수를 확인했다. 이 점검에서 기간·열 역할과 일부 지표·부문·범위·단위는 만들어졌지만 회사·제외 법인 목록은 확인되지 않아 정규화 값과 유효 셀은 모두 0건이었다. RPT-005는 표 행 레이블 추출이 부족해 `metric_key`가 0건이었다. 비교 API는 미확인 값을 임의로 보충하지 않고, 수동 검토로 JSON이 보완된 뒤 색인하도록 한다. 실행 집계와 롤백 검증은 [metric_cells 점검 기록](../report/metric-cells-inspection.md)을 따른다.
 
 페이지 번호는 표지부터 1이다. 문단과 셀의 원문 위치는 문서 ID, 버전, PDF 쪽, 문단 ID 또는 표·셀 ID로 찾는다. 실제 원문 문자열과 사용자 교정값은 JSON에서 별도 필드로 관리한다. 앱이 선택한 표시값을 근거로 쓸 때 교정 여부를 응답에 포함한다.
 
