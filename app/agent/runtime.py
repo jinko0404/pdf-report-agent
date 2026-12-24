@@ -1,5 +1,6 @@
 import json
 import re
+import time
 from dataclasses import dataclass
 
 from app.agent.model import AgentConfigurationError, create_chat_model
@@ -20,6 +21,10 @@ class AgentReply:
     claims: list[dict]
     sources: list[dict]
     history: list[dict[str, str]]
+    model_calls: int
+    tool_calls: list[str]
+    usage: dict[str, int] | None
+    elapsed_ms: int
 
 
 def _message_text(content) -> str:
@@ -65,8 +70,33 @@ def run_report_agent(
         for item in history[-10:]
     ]
     messages.append(HumanMessage(content=question))
+    started_at = time.perf_counter()
     result = agent.invoke({"messages": messages}, config={"recursion_limit": 8})
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000)
     returned_messages = result.get("messages", [])
+    assistant_messages = [message for message in returned_messages if isinstance(message, AIMessage)]
+    usage_totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    has_usage = False
+    for message in assistant_messages:
+        usage = message.usage_metadata or {}
+        if usage:
+            has_usage = True
+            usage_totals["input_tokens"] += int(usage.get("input_tokens", 0))
+            usage_totals["output_tokens"] += int(usage.get("output_tokens", 0))
+            usage_totals["total_tokens"] += int(usage.get("total_tokens", 0))
+        else:
+            provider_usage = (message.response_metadata or {}).get("token_usage") or {}
+            if provider_usage:
+                has_usage = True
+                usage_totals["input_tokens"] += int(provider_usage.get("prompt_tokens", 0))
+                usage_totals["output_tokens"] += int(provider_usage.get("completion_tokens", 0))
+                usage_totals["total_tokens"] += int(provider_usage.get("total_tokens", 0))
+
+    tool_calls = [
+        message.name for message in returned_messages
+        if isinstance(message, ToolMessage) and message.name
+    ]
+    usage_result = usage_totals if has_usage else None
     final_message = next(
         (message for message in reversed(returned_messages)
          if isinstance(message, AIMessage) and not message.tool_calls),
@@ -103,6 +133,10 @@ def run_report_agent(
             claims=[],
             sources=list(source_map.values()),
             history=(history + [{"role": "user", "content": question}, {"role": "assistant", "content": answer}])[-12:],
+            model_calls=len(assistant_messages),
+            tool_calls=tool_calls,
+            usage=usage_result,
+            elapsed_ms=elapsed_ms,
         )
 
     visible_sources = [source_map[source_id] for source_id in cited_ids]
@@ -117,4 +151,8 @@ def run_report_agent(
         claims=[{"text": answer, "source_ids": cited_ids}],
         sources=visible_sources,
         history=(history + [{"role": "user", "content": question}, {"role": "assistant", "content": answer}])[-12:],
+        model_calls=len(assistant_messages),
+        tool_calls=tool_calls,
+        usage=usage_result,
+        elapsed_ms=elapsed_ms,
     )
