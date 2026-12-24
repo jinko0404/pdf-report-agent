@@ -19,8 +19,12 @@ class NoExtractableText(Exception):
 
 def _metadata(cover_text: str) -> dict:
     lines = cover_text.splitlines()
-    title = next((line.strip() for line in lines if line.strip()), None)
-    quarter = re.search(r"(\d{4})년\s*([1-4])분기", title or "")
+    title = next((
+        line.strip() for line in lines
+        if line.strip() and re.search(r"(\d{4})년\s*([1-4])분기", line)
+    ), None)
+    title = title or next((line.strip() for line in lines if line.strip()), None)
+    quarter = re.search(r"(\d{4})년\s*([1-4])분기", "\n".join(lines))
     publication = re.search(r"(?m)^\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s*$", cover_text)
     published_at = None
     if publication:
