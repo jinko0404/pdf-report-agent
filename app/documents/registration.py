@@ -162,13 +162,13 @@ def finish_registration(report_id: str, job_id: str, original: Path) -> None:
             conn.execute(
                 """
                 UPDATE report_agent.reports
-                SET state = %s, draft_revision = %s, title = %s, report_period = %s,
+                SET state = %s, draft_revision = %s, title = %s, issuer = %s, report_period = %s,
                     published_at = %s, published_precision = %s, updated_at = now()
                 WHERE report_id = %s
                 """,
                 (
                     "failed" if error else "review", None if error else 1,
-                    metadata.get("title"), metadata.get("report_period"),
+                    metadata.get("title"), metadata.get("issuer"), metadata.get("report_period"),
                     metadata.get("published_at"), metadata.get("published_precision"), report_id,
                 ),
             )
