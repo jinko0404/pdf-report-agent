@@ -11,6 +11,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.documents.indexing import build_index
+from app.documents.metrics import enrich_document
 from app.documents.vector_index import index_embeddings
 from app.storage.database import connect_database
 
@@ -59,6 +60,10 @@ def _publish_version(conn, directory: Path, report_id: str, base: int | None, dr
         raise RevisionConflict
 
     revision = (base or 0) + 1
+    # Upgrade drafts created before structured metrics were introduced.
+    if document.get("schema_version") == 1:
+        enrich_document(document["metadata"], document["pages"])
+        document["schema_version"] = 2
     document.pop("draft_revision")
     document["revision"] = revision
     filename = f"v{revision}.json"
@@ -80,9 +85,9 @@ def _publish_version(conn, directory: Path, report_id: str, base: int | None, dr
             conn.execute(query, (report_id, revision))
         conn.execute("""
             UPDATE report_agent.reports
-            SET active_revision = %s, draft_revision = NULL, state = 'ready', reviewed = true, updated_at = now()
+            SET active_revision = %s, issuer = %s, draft_revision = NULL, state = 'ready', reviewed = true, updated_at = now()
             WHERE report_id = %s
-            """, (revision, report_id))
+            """, (revision, document["metadata"].get("issuer"), report_id))
         # Publish without replacing any previous file. A DB rollback keeps this file hidden.
         os.link(staged, output)
     return {"report_id": report_id, "revision": revision, "state": "ready", **counts}
