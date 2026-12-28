@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.model import AgentConfigurationError
 from app.agent.runtime import run_report_agent
-from app.agent.sessions import create_session, get_session
+from app.agent.sessions import PendingComparison, create_session, get_session
 from app.agent.summary import SummaryFailed
 from app.documents.confirmation import ReportNotFound, RevisionConflict
 from app.storage.database import connect_database
@@ -17,10 +17,16 @@ from app.storage.database import connect_database
 router = APIRouter(prefix="/api")
 
 
+class ComparisonChoice(BaseModel):
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    scope: Literal["consolidated", "separate"]
+
+
 class MessageRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     scope_mode: Literal["all", "selected"] | None = None
     report_ids: list[str] | None = Field(default=None, max_length=100)
+    comparison_choice: ComparisonChoice | None = None
 
 
 def _error(status: int, request_id: str, code: str, stage: str, message: str) -> JSONResponse:
@@ -82,6 +88,7 @@ def _needs_selection(request_id: str, report_ids: list[str] | None) -> dict:
         "sources": [],
         "calculations": [],
         "summary_coverage": None,
+        "scope_choices": [],
     }
 
 
@@ -114,6 +121,33 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             session.scope_mode = "selected"
             session.report_ids = list(dict.fromkeys(body.report_ids))
 
+        choice = body.comparison_choice
+        pending = session.pending_comparison
+        comparison_plan = None
+        comparison_report_ids = session.report_ids
+        if choice is not None:
+            if (pending is None or choice.request_id != pending.request_id
+                    or pending.scope_mode != session.scope_mode
+                    or set(pending.report_ids or []) != set(session.report_ids or [])):
+                return _error(409, request_id, "COMPARISON_CHOICE_EXPIRED", "comparison_choice",
+                              "이 비교 선택지가 만료됐습니다. 비교 질문을 다시 보내 주세요.")
+            option = next((item for item in pending.choices if item["scope"] == choice.scope), None)
+            if option is None:
+                return _error(409, request_id, "COMPARISON_CHOICE_EXPIRED", "comparison_choice",
+                              "현재 비교에서 사용할 수 없는 기준입니다.")
+            try:
+                if not _current_sources(pending.sources):
+                    return _error(409, request_id, "REVISION_CONFLICT", "source_validation",
+                                  "비교 후보의 보고서 버전이 바뀌었습니다. 다시 질문해 주세요.")
+            except psycopg.Error:
+                return _error(503, request_id, "STORAGE_UNAVAILABLE", "source_validation",
+                              "비교 후보의 버전을 확인할 수 없습니다.")
+            comparison_plan = pending.plan.model_copy(update={"scope": choice.scope})
+            comparison_report_ids = list(dict.fromkeys(
+                source["report_id"] for source in pending.sources if source["id"] in option["source_ids"]
+            ))
+        session.pending_comparison = None
+
         selected_versions: dict[str, int] = {}
         if session.scope_mode == "selected":
             try:
@@ -126,8 +160,8 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
         try:
             scope_changed = previous_scope != (session.scope_mode, session.report_ids)
             reply = run_report_agent(
-                body.question, session.history, session.report_ids, session.previous_sources,
-                scope_changed=scope_changed,
+                body.question, session.history, comparison_report_ids, session.previous_sources,
+                scope_changed=scope_changed, comparison_plan=comparison_plan,
             )
         except (RevisionConflict, ReportNotFound):
             return _error(409, request_id, "REVISION_CONFLICT", "source_validation", "보고서 버전이 바뀌었습니다. 최신 보고서로 다시 질문해 주세요.")
@@ -153,6 +187,11 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             return _error(503, request_id, "STORAGE_UNAVAILABLE", "source_validation", "답변 근거의 버전을 확인할 수 없습니다.")
 
         session.history = reply.history
+        if reply.scope_choices and reply.question_plan is not None:
+            session.pending_comparison = PendingComparison(
+                request_id, reply.question_plan, session.scope_mode, session.report_ids,
+                reply.scope_choices, reply.sources,
+            )
         if reply.status in {"answered", "partial"}:
             session.previous_sources = reply.sources
         scope = _scope_versions(session.scope_mode, session.report_ids, reply.sources, selected_versions)
@@ -165,4 +204,5 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             "sources": reply.sources,
             "calculations": reply.calculations,
             "summary_coverage": reply.summary_coverage,
+            "scope_choices": reply.scope_choices,
         }
