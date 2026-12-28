@@ -245,3 +245,84 @@ def test_comparison_calculation_boundaries(a, b, rate, transition, omission):
     assert result["transition"] == transition
     assert result["omission_reason"] == omission
     assert any(f["operation"] == "rate" for f in result["formulae"]) == (rate is not None)
+
+
+def test_summary_then_source_in_same_chat(metric_workspace, monkeypatch):
+    if os.environ.get("RUN_GPT_LUNA_INTEGRATION") != "1":
+        pytest.skip("Set RUN_GPT_LUNA_INTEGRATION=1 to call the configured model.")
+    from app.agent import sessions as session_store, summary
+    from app.api import sessions
+
+    http, db, ids = metric_workspace
+
+    @contextmanager
+    def savepoint():
+        with db.transaction():
+            yield db
+
+    for module in (summary, sessions):
+        monkeypatch.setattr(module, "connect_database", savepoint)
+    sid = http.post("/api/sessions").json()["session_id"]
+    endpoint = f"/api/sessions/{sid}/messages"
+    try:
+        for alias, period, profit in [("009", "2025-Q3", "6,657"), ("010", "2025-Q4", "7,123")]:
+            rid = register(http, db, ids, alias)[0]["report_id"]
+            response = http.post(endpoint, json={
+                "question": "선택한 보고서 한 편 전체를 요약해줘. 연결 매출과 영업이익, 변동 요인을 포함해줘.",
+                "scope_mode": "selected", "report_ids": [rid],
+            })
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["status"] == "answered" and profit in body["answer"], body
+            coverage = body["summary_coverage"]
+            assert (coverage["report_id"], coverage["revision"], coverage["target_kind"]) == (rid, 1, "active")
+            assert coverage["total_pages"] == 16 and coverage["processed_pages"] == list(range(1, 17))
+            assert body["scope"]["report_versions"] == [{"report_id": rid, "revision": 1}]
+            sources = {s["id"]: s for s in body["sources"]}
+            assert all((s["report_id"], s["revision"]) == (rid, 1) for s in sources.values())
+            claim = next(c for c in body["claims"] if "연결 영업이익은" in c["text"] and profit in c["text"])
+            cited = sources[claim["source_ids"][0]]
+            number = list(sources).index(cited["id"]) + 1
+            response = http.post(endpoint, json={"question": f"그 영업이익의 원문 [{number}]를 보여줘."})
+            assert response.status_code == 200, response.text
+            followup = response.json()
+            assert followup["status"] == "answered" and followup["summary_coverage"] is None
+            source = followup["sources"][0]
+            assert len(followup["sources"]) == 1
+            assert (source["id"], source["report_id"], source["revision"], source["page"]) == (
+                cited["id"], rid, 1, cited["page"],
+            )
+            cell = source["table_cells"][0]
+            assert cell["data_period"] == period and cell["display_value"] == profit
+            assert "영업이익" in cell["row_label"] and cell["column_label"]
+            assert source["pdf_url"].endswith(f'#page={source["page"]}')
+            pdf = http.get(source["pdf_url"])
+            assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+            print(alias, "pages", coverage["total_pages"], "claims", len(body["claims"]),
+                  "citation", number, "page", source["page"], "revision", source["revision"], "profit", profit)
+
+        jobs_before = db.execute("SELECT count(*) FROM report_agent.jobs WHERE report_id=%s", (rid,)).fetchone()
+        direct = http.post(f"/api/reports/{rid}/summary",
+                           json={"target_kind": "active", "revision": 1, "mode": "generate"})
+        assert direct.status_code == 200, direct.text
+        assert direct.json()["summary_coverage"] == coverage
+        assert db.execute("SELECT count(*) FROM report_agent.jobs WHERE report_id=%s", (rid,)).fetchone() == jobs_before
+        assert http.get(f"/api/reports/{rid}").json()["document"]["summary"] is None
+        print("Direct synchronous summary returned a candidate without creating a job")
+        # Simulate version publication inside the rollback-only transaction.
+        db.execute("""
+            INSERT INTO report_agent.report_versions (report_id, revision, json_path, json_sha256, page_count)
+            SELECT report_id, 2, json_path, json_sha256, page_count FROM report_agent.report_versions
+            WHERE report_id = %s AND revision = 1
+            """, (rid,))
+        db.execute("UPDATE report_agent.reports SET active_revision=2 WHERE report_id=%s", (rid,))
+        rejected = http.post(endpoint, json={"question": "직전 답변의 출처 [1] 원문을 다시 보여줘."})
+        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "REVISION_CONFLICT", rejected.text
+        assert http.get(source["pdf_url"]).status_code == 409
+        stale = http.post(f"/api/reports/{rid}/summary",
+                          json={"target_kind": "active", "revision": 1, "mode": "generate"})
+        assert stale.status_code == 409 and stale.json()["error"]["code"] == "REVISION_CONFLICT"
+        print("Previous chat citation, versioned PDF and stale summary request rejected with HTTP 409")
+    finally:
+        with session_store._sessions_lock:
+            session_store._sessions.pop(sid, None)
