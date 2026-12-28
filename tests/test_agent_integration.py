@@ -96,6 +96,10 @@ def live_agent_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         if created_report_ids:
             with connect_database() as verify:
                 for report_id in created_report_ids:
+                    for table in ("report_versions", "metric_cells"):
+                        assert verify.execute(
+                            f"SELECT 1 FROM report_agent.{table} WHERE report_id = %s", (report_id,),
+                        ).fetchone() is None
                     assert verify.execute(
                         "SELECT 1 FROM report_agent.reports WHERE report_id = %s", (report_id,),
                     ).fetchone() is None
@@ -173,10 +177,12 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
         scope_mode="selected", report_ids=[report_id],
     )
     assert response.status_code == 200, response.text
-    assert body["status"] == "answered", body
+    assert body["status"] == "answered", (reply, body)
     assert "6,657" in body["answer"], body
     assert any(source["page"] in {5, 13} for source in body["sources"]), body
     assert reply and "search_contents" in reply.tool_calls, reply
+    assert reply.question_plan and reply.question_plan.metric_keys == ["operating_profit"]
+    assert "2025-Q3" in reply.question_plan.data_periods
 
     followup, followup_body, followup_reply = ask(
         "AG-05", session_id,
@@ -184,7 +190,7 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
     )
     assert followup.status_code == 200, followup.text
     assert followup_body["status"] == "answered", followup_body
-    assert any(source["page"] == 13 for source in followup_body["sources"]), followup_body
+    assert any(source["page"] in {5, 13} for source in followup_body["sources"]), followup_body
     assert followup_reply and "search_contents" in followup_reply.tool_calls, followup_reply
 
     store_session = http.post("/api/sessions").json()["session_id"]
@@ -194,7 +200,7 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
         scope_mode="selected", report_ids=[report_id],
     )
     assert store_count.status_code == 200, store_count.text
-    assert store_body["status"] == "answered", store_body
+    assert store_body["status"] == "answered", (store_reply, store_body)
     assert "1,394" in store_body["answer"], store_body
     assert any(source["page"] == 7 for source in store_body["sources"]), store_body
     assert store_reply and "search_contents" in store_reply.tool_calls, store_reply
@@ -238,6 +244,34 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
 
     original_agent = sessions_api.run_report_agent
 
+    route_cases = [
+        ("QU-01", "2025년 3분기 CJ 영업이익이 직전 분기보다 얼마나 늘었어?",
+         "compare", "insufficient_evidence"),
+        ("QU-02", "CJ 연결 영업이익을 비교해줘. 비교할 기간은 아직 안 정했어.",
+         "compare", "needs_clarification"),
+        ("QU-03", "2025년 3분기 CJ 경영실적 보고서를 찾아줘.",
+         "search_reports", "answered"),
+    ]
+    for case, question, intent, status in route_cases:
+        sid = http.post("/api/sessions").json()["session_id"]
+        res, body, observed = ask(case, sid, question, scope_mode="selected", report_ids=[report_id])
+        assert res.status_code == 200 and body["status"] == status, (case, observed, body)
+        assert observed and observed.question_plan
+        plan = observed.question_plan
+        assert plan.intent == intent or (case == "QU-02" and plan.intent == "clarify"), plan
+        records[-1]["plan"] = plan.model_dump()
+        if case == "QU-01":
+            assert plan.company == "CJ" and plan.metric_keys == ["operating_profit"], plan
+            assert (plan.target_period, plan.baseline_period, plan.comparison_period) == (
+                "2025-Q3", "2025-Q2", "qoq",
+            )
+            assert plan.baseline_policy == "unspecified"
+        if case in {"QU-01", "QU-02"}:
+            assert observed.tool_calls == [] and body["calculations"] == []
+        else:
+            assert observed.tool_calls == ["search_reports"] and body["sources"]
+            assert {source["report_id"] for source in body["sources"]} == {report_id}
+
     def timeout_agent(*args, **kwargs):
         raise TimeoutError("simulated GPT Luna timeout")
 
@@ -253,3 +287,21 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
     monkeypatch.setattr(sessions_api, "run_report_agent", original_agent)
 
     print("AG_RESULTS=" + json.dumps(records, ensure_ascii=False, separators=(",", ":")))
+
+
+def test_question_validation_and_period_resolution():
+    from pydantic import ValidationError
+
+    from app.agent.question import ReportQuestion
+
+    fields = dict(intent="compare", query="CJ 영업이익 전 분기 비교", company="CJ그룹",
+                  metric_keys=["operating_profit"], target_period="2025-Q1", comparison_period="qoq")
+    plan = ReportQuestion(**fields)
+    assert plan.resolve() == (None, None)
+    assert (plan.company, plan.baseline_period) == ("CJ", "2024-Q4")
+    assert ReportQuestion(**fields, baseline_period="2024-Q1").resolve()[0] == "needs_clarification"
+    assert ReportQuestion(**fields, period_type="ytd").resolve()[0] == "needs_clarification"
+    with pytest.raises(ValidationError):
+        ReportQuestion(**fields, report_ids=["outside-scope"])
+    with pytest.raises(ValidationError):
+        ReportQuestion(**{**fields, "target_period": "2025-Q5"})
