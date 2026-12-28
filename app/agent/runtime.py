@@ -9,6 +9,8 @@ from app.agent.model import create_chat_model
 from app.agent.comparison import compare_reports
 from app.agent.question import ReportQuestion
 from app.agent.search_tool import make_search_contents_tool
+from app.agent.source import get_source
+from app.agent.summary import summarize_report, summary_target
 
 SOURCE_MARKER = re.compile(r"\[\[source:([0-9a-f]{32})\]\]")
 SYSTEM_PROMPT = """너는 기업 보고서 분석 에이전트다. 답변은 한국어로 작성한다.
@@ -20,6 +22,8 @@ SYSTEM_PROMPT = """너는 기업 보고서 분석 에이전트다. 답변은 한
 
 ROUTING_PROMPT = """한국어 보고서 질문을 ReportQuestion 도구 인자로 구조화한다.
 직전 대화는 생략된 대상을 복원하는 데 사용하고 query에 회사, 지표와 기간을 포함한다.
+선택 문서의 전체 요약을 요청하면 summarize_report로 분류한다. 문서가 한 편 선택된 경우
+회사나 기간을 재질문하지 말고 사용자가 명시한 필터만 입력한다.
 본문 사실이나 보고서에 공시된 수치·증감률을 묻는 질문은 search_contents,
 관련 문서를 찾아 달라는 요청은 search_reports, 문서 전체 요약은 summarize_report로 분류한다.
 두 기간의 값을 대조하거나 차이·증감률을 직접 구하는 요청은 compare다.
@@ -28,7 +32,9 @@ ROUTING_PROMPT = """한국어 보고서 질문을 ReportQuestion 도구 인자�
 target_period는 계산 대상 기간이다. 직접 계산하라는 요청이 없는 공시 증감률 조회는 search_contents다.
 증감의 이유나 변동 요인을 묻는 질문은 search_contents다. 모델 답변에서는
 전년 동기 요인을 전 분기 대비 원인으로 인용하지 않는다.
-명시적으로 앞서 답한 내용의 출처만 요청하면 get_source, 쓰기나 보고서 업무 밖 요청은 unsupported다.
+앞선 답변의 원문, 근거, 출처를 요청하면 get_source다. 인용 번호가 명시됐거나
+앞선 답변에서 찾을 수 있으면 source_numbers에 선택한 번호를 넣는다. 번호는 없으면 만들지 않는다.
+ 쓰기나 보고서 업무 밖 요청은 unsupported다.
 정답이나 수치를 만들어 채우지 않는다. 기간이 모호하면 추측하지 말고 필드를 비우거나 clarify를 선택한다.
 report_periods는 사용자가 지정한 보고서 발행 대상 분기, data_periods는 찾는 수치의 기간이다.
 검색에서 지정 보고서의 비교 열을 찾을 때 두 필드를 구분한다.
@@ -45,12 +51,6 @@ comparison_period=custom이다. 기준 기간이 직접 주어지지 않았다�
 비교 기준은 같은 보고서의 열이면 report, 최초 발표값이면 first_release, 미지정이면 unspecified다.
 """
 
-PENDING_TOOLS = {
-    "summarize_report": "보고서 전체 요약 기능은 아직 사용할 수 없습니다.",
-    "get_source": "답변에 표시된 원문 링크에서 출처를 확인할 수 있습니다.",
-}
-
-
 @dataclass
 class AgentReply:
     status: str
@@ -64,6 +64,7 @@ class AgentReply:
     elapsed_ms: int
     question_plan: ReportQuestion | None = None
     calculations: list[dict] = field(default_factory=list)
+    summary_coverage: dict | None = None
 
 
 def _message_text(content) -> str:
@@ -91,24 +92,31 @@ def run_report_agent(
     question: str,
     history: list[dict[str, str]],
     report_ids: list[str] | None,
+    previous_sources: list[dict] | None = None,
+    *,
+    scope_changed: bool = False,
 ) -> AgentReply:
     from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
     model = create_chat_model()
+    context = [] if scope_changed and "요약" in question else history[-10:]
     messages = [
         HumanMessage(content=item["content"]) if item["role"] == "user"
         else AIMessage(content=item["content"])
-        for item in history[-10:]
+        for item in context
     ]
     messages.append(HumanMessage(content=question))
     started_at = time.perf_counter()
+    selected = "전체 범위" if report_ids is None else f"서버에서 선택한 문서 {len(report_ids)}편"
     route = model.bind_tools([ReportQuestion], tool_choice="ReportQuestion").invoke([
-        SystemMessage(content=f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}"), *messages,
+        SystemMessage(content=f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}\n{selected}"), *messages,
     ])
     assistant_messages = [route]
     tool_calls: list[str] = []
     sources: list[dict] = []
     calculation_records: list[dict] = []
+    summary_coverage = None
+    summary_claims = None
     answer_status = "answered"
     raw_answer = ""
     stop_status, stop_answer = None, None
@@ -147,9 +155,46 @@ def run_report_agent(
             tool_calls.extend(result.tool_calls)
             calculation_records = result.calculations
             sources = [{**item, "source_id": item["id"]} for item in result.sources]
-        else:
-            stop_status = "insufficient_evidence"
-            stop_answer = PENDING_TOOLS[plan.intent]
+        elif plan.intent == "summarize_report":
+            target = summary_target(report_ids, plan.report_periods, plan.issuer)
+            if target is None:
+                stop_status = "needs_clarification"
+                stop_answer = "요약할 확정 보고서 한 편을 선택해 주세요."
+            else:
+                summary = summarize_report(*target, model)
+                assistant_messages.extend(summary.model_messages)
+                summary_coverage = summary.coverage
+                summary_claims = summary.claims
+                sources = [{**source, "source_id": source["id"]} for source in summary.sources]
+                raw_answer = "\n".join(
+                    f'- {claim["text"]} [[source:{claim["source_ids"][0]}]]'
+                    for claim in summary.claims
+                )
+                tool_calls.append("summarize_report")
+        elif plan.intent == "get_source":
+            previous = previous_sources or []
+            explicit = [
+                int(n) for n in re.findall(r"\[(\d{1,3})\]", question)
+            ]
+            numbers = list(dict.fromkeys(explicit or plan.source_numbers or ([1] if len(previous) == 1 else [])))
+            if not numbers or any(not 1 <= n <= len(previous) for n in numbers):
+                stop_status = "needs_clarification"
+                stop_answer = "직전 답변에서 확인할 출처 번호를 알려 주세요."
+            else:
+                for number in numbers:
+                    ref = get_source(previous[number - 1]["id"], previous, report_ids)
+                    if ref is None:
+                        sources = []
+                        stop_status = "insufficient_evidence"
+                        stop_answer = "현재 대화 범위에서 요청한 출처를 열 수 없습니다."
+                        break
+                    sources.append({**ref, "source_id": ref["id"]})
+                tool_calls.append("get_source")
+                raw_answer = "\n\n".join(
+                    f'{ref["title"]} {ref["page"]}쪽 · 버전 {ref["revision"]} [[source:{ref["id"]}]]\n'
+                    f'{ref["excerpt"]}'
+                    for ref in sources
+                )
     elapsed_ms = round((time.perf_counter() - started_at) * 1000)
     usage_totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     has_usage = False
@@ -173,7 +218,8 @@ def run_report_agent(
         "id": source["source_id"],
         **{key: source[key] for key in ("report_id", "revision", "title", "page",
                                        "excerpt", "source_refs", "pdf_url")},
-        "corrected": False,
+        **({"table_cells": source["table_cells"]} if "table_cells" in source else {}),
+        "corrected": source.get("corrected", False),
     } for source in sources}
 
     cited_ids = list(dict.fromkeys(
@@ -204,7 +250,8 @@ def run_report_agent(
     return AgentReply(
         status=answer_status,
         answer=answer,
-        claims=[{"text": answer, "source_ids": cited_ids}] if answer_status in {"answered", "partial"} else [],
+        claims=(summary_claims or [{"text": answer, "source_ids": cited_ids}])
+        if answer_status in {"answered", "partial"} else [],
         sources=visible_sources,
         history=(history + [{"role": "user", "content": question}, {"role": "assistant", "content": answer}])[-12:],
         model_calls=len(assistant_messages),
@@ -213,4 +260,5 @@ def run_report_agent(
         elapsed_ms=elapsed_ms,
         question_plan=plan,
         calculations=calculation_records,
+        summary_coverage=summary_coverage,
     )
