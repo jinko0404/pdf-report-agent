@@ -87,7 +87,7 @@ def _rank(rows: list[dict], semantic_ids: list[str], request: SearchRequest) -> 
     return sorted(ranked, key=lambda pair: (-pair[1], pair[0]["report_id"], pair[0]["page"], pair[0]["chunk_id"]))
 
 
-def search(request: SearchRequest) -> dict:
+def search(request: SearchRequest, *, include_chunks: bool = False) -> dict:
     params = request.model_dump(exclude={"query", "limit"})
     query_vector = None
     if request.report_ids != []:
@@ -124,13 +124,20 @@ def search(request: SearchRequest) -> dict:
 
     pages: dict[tuple, dict] = {}
     reports: dict[str, dict] = {}
+    chunks: dict[tuple, list[dict]] = {}
     for row, score in _rank(rows, semantic_ids, request):
         report_id, page = row["report_id"], row["page"]
-        pages.setdefault((report_id, page), {
+        hit = {
             "report_id": report_id, "page": page, "revision": row["revision"], "score": score,
             "excerpt": row["text"][:800], "source": row["source_refs"], "chunk_id": row["chunk_id"],
             "pdf_url": f"/api/reports/{report_id}/pdf#page={page}",
-        })
+        }
+        key = (report_id, page)
+        pages.setdefault(key, hit)
+        if include_chunks:
+            excerpts = chunks.setdefault(key, [])
+            if len(excerpts) < 3:
+                excerpts.append(hit)
         reports.setdefault(report_id, {
             "report_id": report_id, "title": row["title"], "issuer": row["issuer"],
             "report_period": row["report_period"], "revision": row["revision"], "score": score,
@@ -142,4 +149,6 @@ def search(request: SearchRequest) -> dict:
         "degraded": bool(rows) and (query_vector is None or any(not row["current_embedding"] for row in rows)),
         "reports": list(reports.values())[:request.limit],
         "pages": list(pages.values())[:request.limit],
+        **({"chunks": [hit for key in list(pages)[:request.limit] for hit in chunks[key]]}
+           if include_chunks else {}),
     }
