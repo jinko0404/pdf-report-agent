@@ -17,6 +17,7 @@ TRANSITIONS = {
     "turnaround_profit": "흑자 전환", "turnaround_loss": "적자 전환", "break_even": "손익분기 도달",
     "loss_narrowed": "손실 축소", "loss_widened": "손실 확대", "loss_unchanged": "손실 동일",
 }
+SCOPE_LABELS = {"consolidated": "연결 기준", "separate": "별도 기준"}
 RATE_ROLES = {"yoy": "yoy_rate", "qoq": "qoq_rate"}
 
 
@@ -27,6 +28,7 @@ class Comparison:
     sources: list[dict] = field(default_factory=list)
     calculations: list[dict] = field(default_factory=list)
     tool_calls: list[str] = field(default_factory=lambda: ["compare_reports"])
+    scope_choices: list[dict] = field(default_factory=list)
 
 
 def _cell_id(cell):
@@ -217,7 +219,7 @@ def calculate_metrics(conn, plan, report_ids, pair):
             disclosed = dict(display_value=rate["display_value"], source_id=sources[-1]["id"])
     metric = "operating_margin" if margin else a["metric_key"]
     result = _arithmetic(a["normalized_value"], b["normalized_value"], a["unit"], metric, margin)
-    return dict(metric_key=metric, comparison_period=None if margin else plan.comparison_period,
+    return dict(metric_key=metric, scope=a["scope"], comparison_period=None if margin else plan.comparison_period,
                 baseline_policy=None if margin else plan.baseline_policy,
                 baseline=operand(a, sources[0]), comparison=operand(b, sources[1]),
                 disclosed_rate=disclosed, deferred_reason=None, **result), sources
@@ -227,23 +229,36 @@ def _cite(source):
     return f'[[source:{source["id"]}]]'
 
 
+def _period_label(period):
+    year, _, quarter = period.partition("-Q")
+    return f"{year}년 {quarter}분기" if quarter else f"{year}년"
+
+
 def _describe(calc, sources):
     value = calc["computed"]
     metric = LABELS[calc["metric_key"]]
+    basis = SCOPE_LABELS[calc["scope"]]
     if calc["comparison_period"] is None:
-        return (f'{metric} {Decimal(value["rate"]):,f}% (영업이익 ÷ 매출액). ' if value["rate"] is not None
-                else f'{metric} 보류. 매출액이 0 이하입니다. ') + "".join(map(_cite, sources))
+        return (f'{basis} {metric} {Decimal(value["rate"]):,f}% (영업이익 ÷ 매출액). ' if value["rate"] is not None
+                else f'{basis} {metric} 보류. 매출액이 0 이하입니다. ') + "".join(map(_cite, sources))
     a, b = calc["baseline"], calc["comparison"]
-    result = (f'{metric}은 {a["data_period"]} {Decimal(a["value"]):,f}{a["unit"]} {_cite(sources[0])}에서 '
-              f'{b["data_period"]} {Decimal(b["value"]):,f}{b["unit"]} {_cite(sources[1])}로 변했습니다.')
+    result = (f'{basis} {metric}은 {_period_label(a["data_period"])} {Decimal(a["value"]):,f}{a["unit"]} {_cite(sources[0])}에서 '
+              f'{_period_label(b["data_period"])} {Decimal(b["value"]):,f}{b["unit"]} {_cite(sources[1])}로 변했습니다.')
     delta = value["percentage_point_delta"] if value["delta_unit"] == "%p" else value["delta"]
     result += f' 증감 {Decimal(delta):+,f}{value["delta_unit"]}.'
     if value["rate"] is not None:
         result += f' 재계산 증감률 {Decimal(value["rate"]):,f}%.'
-    elif calc["omission_reason"]:
-        result += " 이 기준에서는 증감률을 생략합니다."
     if calc["transition"]:
         result += f' {TRANSITIONS[calc["transition"]]}.'
+    reasons = {
+        "zero_baseline": "기준값이 0이어서 증감률을 계산할 수 없습니다.",
+        "negative_baseline": "기준값이 음수여서 증감률을 생략했습니다.",
+        "negative_comparison": "양수에서 음수로 바뀌어 증감률을 생략했습니다.",
+    }
+    if calc["transition"] == "turnaround_loss":
+        result += " 흑자에서 적자로 전환되어 증감률을 생략했습니다."
+    elif calc["omission_reason"] in reasons:
+        result += " " + reasons[calc["omission_reason"]]
     if calc["disclosed_rate"]:
         result += f' 원문 공시율 {calc["disclosed_rate"]["display_value"]} {_cite(sources[-1])}.'
     return result
@@ -259,6 +274,30 @@ def _describe_candidates(rows):
         lines.append(f'{row["report_period"]} 보고서 {row["page"]}쪽 {row["column_label"]} 열 '
                      f'{_display(row)} ({scope}, {basis}) {_cite(source)}')
     return lines, sources
+
+
+def _scope_choices(pairs, groups):
+    by_scope = {group[0][2] for group in groups}
+    bases = {identity[:2] + identity[3:] for identity, _, _ in groups}
+    if len(groups) != 2 or len(bases) != 1 or by_scope != set(SCOPE_LABELS):
+        return [], []
+    options, sources = [], []
+    for scope, label in SCOPE_LABELS.items():
+        a, b = max(
+            (pair for pair in pairs if pair[0]["scope"] == scope),
+            key=lambda pair: sum(_current(cell) for cell in pair),
+        )
+        evidence = [_source(a), _source(b)]
+        options.append({
+            "scope": scope, "label": label,
+            "preview": " → ".join(
+                f'{_period_label(c["data_period"])} {Decimal(c["normalized_value"]):,f}{c["unit"]}'
+                for c in (a, b)
+            ),
+            "source_ids": [source["id"] for source in evidence],
+        })
+        sources.extend(evidence)
+    return options, sources
 
 
 def compare_reports(plan: ReportQuestion, report_ids: list[str] | None) -> Comparison:
@@ -280,6 +319,13 @@ def compare_reports(plan: ReportQuestion, report_ids: list[str] | None) -> Compa
             pairs = _pairs(candidates, plan)
             admitted = [(a, b) for a, b in pairs if _usable(a) and _usable(b) and _identity(a) == _identity(b)]
             groups = {(_identity(a), a["normalized_value"], b["normalized_value"]) for a, b in admitted}
+            if plan.intent == "compare" and plan.scope is None and len(keys) == 1:
+                options, evidence = _scope_choices(admitted, groups)
+                if options:
+                    return Comparison(
+                        "needs_clarification", "연결 기준과 별도 기준 중 어느 쪽으로 비교할까요?",
+                        sources=evidence, scope_choices=options,
+                    )
             if len(groups) != 1:
                 choices = list({_cell_id(r): r for pair in (admitted or pairs) for r in pair}.values())
                 if not choices:
