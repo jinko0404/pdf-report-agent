@@ -150,7 +150,7 @@ def test_report_workspace_browser(browser_server):
     expect(answers.last).to_contain_text("466")
     expect(answers.last).to_contain_text("7.00%")
     answers.last.get_by_text("계산 근거", exact=True).first.click()
-    expect(answers.last.get_by_text("(118709) - (114285)", exact=True)).to_be_visible()
+    expect(answers.last.get_by_text("(118,709) - (114,285)", exact=True)).to_be_visible()
     print("Two-report comparison: +466 at 7.00%, revenue formula visible")
 
     filtered = page.request.get(url + "/api/reports?report_periods=2025-Q4&state=ready&sort=published_at_desc")
