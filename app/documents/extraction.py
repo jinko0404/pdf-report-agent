@@ -19,7 +19,25 @@ class NoExtractableText(Exception):
     pass
 
 
-def _metadata(cover_text: str) -> dict:
+ENGLISH_EARNINGS_PERIOD = re.compile(
+    r"(?<!\w)(?:([1-4])Q\s*('?\d{2}|\d{4})|Q([1-4])\s*('?\d{2}|\d{4}))"
+    r"\s+Earnings\s+Review(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _english_earnings_period(front_pages: list[str]) -> str | None:
+    periods = set()
+    for text in front_pages:
+        for match in ENGLISH_EARNINGS_PERIOD.finditer(text):
+            quarter = match[1] or match[3]
+            year = (match[2] or match[4]).lstrip("'")
+            year = "20" + year if len(year) == 2 else year
+            periods.add(f"{year}-Q{quarter}")
+    return next(iter(periods)) if len(periods) == 1 else None
+
+
+def _metadata(cover_text: str, front_pages: list[str] | None = None) -> dict:
     lines = cover_text.splitlines()
     title = next((
         line.strip() for line in lines
@@ -37,7 +55,10 @@ def _metadata(cover_text: str) -> dict:
     return {
         "title": title,
         "issuer": None,
-        "report_period": f"{quarter[1]}-Q{quarter[2]}" if quarter else None,
+        "report_period": (
+            f"{quarter[1]}-Q{quarter[2]}" if quarter
+            else _english_earnings_period(front_pages or [cover_text])
+        ),
         "published_at": published_at,
         "published_precision": "day" if published_at else None,
         "category": None,
@@ -115,7 +136,7 @@ def extract_document(original: Path, report_id: str) -> dict:
             {"page": number, "text": text, "tables": _extract_tables(page, number)}
             for number, (page, text) in enumerate(zip(pdf.pages, texts, strict=True), 1)
         ]
-    metadata = _metadata(texts[0])
+    metadata = _metadata(texts[0], texts[:5])
     enrich_document(metadata, pages)
     return {
         "schema_version": 2, "report_id": report_id, "metadata": metadata,
