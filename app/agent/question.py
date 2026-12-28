@@ -32,6 +32,10 @@ class ReportQuestion(BaseModel):
     baseline_policy: Literal["report", "first_release", "unspecified"] = "unspecified"
     scope: Literal["consolidated", "separate"] | None = None
     segment: str | None = Field(default=None, max_length=100)
+    source_numbers: list[Annotated[int, Field(ge=1)]] = Field(
+        default_factory=list, max_length=10,
+        description="get_source 요청에서 사용자가 가리킨 직전 답변의 인용 번호",
+    )
 
     def resolve(self) -> tuple[str | None, str | None]:
         """Return a server-owned stop message when inputs are missing or inconsistent."""
