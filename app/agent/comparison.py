@@ -231,15 +231,15 @@ def _describe(calc, sources):
     value = calc["computed"]
     metric = LABELS[calc["metric_key"]]
     if calc["comparison_period"] is None:
-        return (f'{metric} {value["rate"]}% (영업이익 ÷ 매출액). ' if value["rate"] is not None
+        return (f'{metric} {Decimal(value["rate"]):,f}% (영업이익 ÷ 매출액). ' if value["rate"] is not None
                 else f'{metric} 보류. 매출액이 0 이하입니다. ') + "".join(map(_cite, sources))
     a, b = calc["baseline"], calc["comparison"]
-    result = (f'{metric}은 {a["data_period"]} {a["value"]}{a["unit"]} {_cite(sources[0])}에서 '
-              f'{b["data_period"]} {b["value"]}{b["unit"]} {_cite(sources[1])}로 변했습니다.')
+    result = (f'{metric}은 {a["data_period"]} {Decimal(a["value"]):,f}{a["unit"]} {_cite(sources[0])}에서 '
+              f'{b["data_period"]} {Decimal(b["value"]):,f}{b["unit"]} {_cite(sources[1])}로 변했습니다.')
     delta = value["percentage_point_delta"] if value["delta_unit"] == "%p" else value["delta"]
-    result += f' 증감 {Decimal(delta):+f}{value["delta_unit"]}.'
+    result += f' 증감 {Decimal(delta):+,f}{value["delta_unit"]}.'
     if value["rate"] is not None:
-        result += f' 재계산 증감률 {value["rate"]}%.'
+        result += f' 재계산 증감률 {Decimal(value["rate"]):,f}%.'
     elif calc["omission_reason"]:
         result += " 이 기준에서는 증감률을 생략합니다."
     if calc["transition"]:
@@ -291,7 +291,7 @@ def compare_reports(plan: ReportQuestion, report_ids: list[str] | None) -> Compa
                     answer.append(f'{LABELS[key]} 비교 후보가 여러 개입니다. 사용할 집계 범위나 기준 자료를 지정해 주세요.')
                     amounts = {a["normalized_value"] for a, _ in admitted}
                     if len(amounts) > 1 and len({_identity(a) for a, _ in admitted}) == 1:
-                        answer.append(f'기준값 간 최대 차이 {max(amounts)-min(amounts):f}{admitted[0][0]["unit"]}.')
+                        answer.append(f'기준값 간 최대 차이 {max(amounts)-min(amounts):,f}{admitted[0][0]["unit"]}.')
                 else:
                     answer.append(f'{LABELS[key]}에서 같은 기간 유형·집계 기준·단위의 유효 셀 쌍을 확인하지 못했습니다.')
                 answer.extend(lines)
@@ -329,7 +329,7 @@ def _reconcile(rows):
             continue
         values = [row["normalized_value"] for row in group]
         found = True
-        lines.append(f'{LABELS[metric]}의 출처별 최대 차이는 {max(values)-min(values):f}{identity[4]}입니다.')
+        lines.append(f'{LABELS[metric]}의 출처별 최대 차이는 {max(values)-min(values):,f}{identity[4]}입니다.')
     if not found:
         lines.insert(0, "같은 집계 기준의 수치를 두 편 이상에서 확인하지 못했습니다.")
     return Comparison("answered" if found else "insufficient_evidence", "\n".join(lines), sources)
