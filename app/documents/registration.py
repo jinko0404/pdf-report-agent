@@ -14,6 +14,7 @@ from pdfplumber.utils.exceptions import PdfminerException
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from app.documents.confirmation import RevisionConflict
 from app.documents.extraction import NoExtractableText, extract_document, save_extraction
 from app.storage.database import connect_database
 
@@ -89,7 +90,9 @@ def get_job(job_id: str) -> dict | None:
             return cursor.fetchone()
 
 
-def get_report_view(report_id: str, view: str, storage: Path) -> dict | None:
+def get_report_view(
+    report_id: str, view: str, storage: Path, *, expected_revision: int | None = None,
+) -> dict | None:
     if not re.fullmatch(r"[0-9a-f]{32}", report_id):
         return None
     with connect_database() as conn:
@@ -107,12 +110,18 @@ def get_report_view(report_id: str, view: str, storage: Path) -> dict | None:
     if report is None:
         return None
     revision = report["draft_revision"] if view == "draft" else report["active_revision"]
+    if expected_revision is not None and revision != expected_revision:
+        raise RevisionConflict
     if revision is None:
         return {**report, "document": None}
 
     name = "draft.json" if view == "draft" else f"v{revision}.json"
     document = json.loads((storage / "reports" / report_id / name).read_text(encoding="utf-8"))
-    if view == "draft" and document["draft_revision"] != revision:
+    if expected_revision is not None:
+        revision_field = "draft_revision" if view == "draft" else "revision"
+        if document.get(revision_field) != expected_revision or document.get("report_id") != report_id:
+            raise RevisionConflict
+    elif view == "draft" and document["draft_revision"] != revision:
         raise ValueError("Draft version does not match the database")
     pages = document["pages"]
     return {
