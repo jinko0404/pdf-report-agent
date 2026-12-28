@@ -49,6 +49,7 @@ company=CJ, metric_keys=["operating_profit"], target_period=2025-Q3, comparison_
 metric_keys=["online_sales_ratio"], baseline_period=2025-Q3, target_period=2025-Q4,
 comparison_period=custom이다. 기준 기간이 직접 주어지지 않았다면 Python에서 도출한다. 비교할 두 기간이 직접 주어졌고 YoY나 QoQ 지정이 없으면 custom이다.
 비교 기준은 같은 보고서의 열이면 report, 최초 발표값이면 first_release, 미지정이면 unspecified다.
+연결·별도를 직접 지정하지 않았으면 scope를 비워 둔다. 흑자·적자 여부로 연결·별도를 추측하지 않는다.
 """
 
 @dataclass
@@ -65,6 +66,7 @@ class AgentReply:
     question_plan: ReportQuestion | None = None
     calculations: list[dict] = field(default_factory=list)
     summary_coverage: dict | None = None
+    scope_choices: list[dict] = field(default_factory=list)
 
 
 def _message_text(content) -> str:
@@ -95,23 +97,27 @@ def run_report_agent(
     previous_sources: list[dict] | None = None,
     *,
     scope_changed: bool = False,
+    comparison_plan: ReportQuestion | None = None,
 ) -> AgentReply:
     from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
-    model = create_chat_model()
-    context = [] if scope_changed and "요약" in question else history[-10:]
-    messages = [
-        HumanMessage(content=item["content"]) if item["role"] == "user"
-        else AIMessage(content=item["content"])
-        for item in context
-    ]
-    messages.append(HumanMessage(content=question))
     started_at = time.perf_counter()
-    selected = "전체 범위" if report_ids is None else f"서버에서 선택한 문서 {len(report_ids)}편"
-    route = model.bind_tools([ReportQuestion], tool_choice="ReportQuestion").invoke([
-        SystemMessage(content=f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}\n{selected}"), *messages,
-    ])
-    assistant_messages = [route]
+    assistant_messages = []
+    plan = comparison_plan
+    if plan is None:
+        model = create_chat_model()
+        context = [] if scope_changed and "요약" in question else history[-10:]
+        messages = [
+            HumanMessage(content=item["content"]) if item["role"] == "user"
+            else AIMessage(content=item["content"])
+            for item in context
+        ]
+        messages.append(HumanMessage(content=question))
+        selected = "전체 범위" if report_ids is None else f"서버에서 선택한 문서 {len(report_ids)}편"
+        route = model.bind_tools([ReportQuestion], tool_choice="ReportQuestion").invoke([
+            SystemMessage(content=f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}\n{selected}"), *messages,
+        ])
+        assistant_messages.append(route)
     tool_calls: list[str] = []
     sources: list[dict] = []
     calculation_records: list[dict] = []
@@ -120,11 +126,12 @@ def run_report_agent(
     answer_status = "answered"
     raw_answer = ""
     stop_status, stop_answer = None, None
-    plan = None
+    scope_choices = []
     try:
-        if len(route.tool_calls) != 1 or route.tool_calls[0]["name"] != "ReportQuestion":
-            raise ValueError("Expected one structured question")
-        plan = ReportQuestion.model_validate(route.tool_calls[0]["args"])
+        if plan is None:
+            if len(route.tool_calls) != 1 or route.tool_calls[0]["name"] != "ReportQuestion":
+                raise ValueError("Expected one structured question")
+            plan = ReportQuestion.model_validate(route.tool_calls[0]["args"])
         stop_status, stop_answer = plan.resolve()
     except ValueError:
         stop_status = "needs_clarification"
@@ -154,6 +161,7 @@ def run_report_agent(
             raw_answer = result.answer
             tool_calls.extend(result.tool_calls)
             calculation_records = result.calculations
+            scope_choices = result.scope_choices
             sources = [{**item, "source_id": item["id"]} for item in result.sources]
         elif plan.intent == "summarize_report":
             target = summary_target(report_ids, plan.report_periods, plan.issuer)
@@ -239,6 +247,7 @@ def run_report_agent(
             elapsed_ms=elapsed_ms,
             question_plan=plan,
             calculations=calculation_records,
+            scope_choices=scope_choices,
         )
 
     visible_sources = [source_map[source_id] for source_id in cited_ids]
@@ -261,4 +270,5 @@ def run_report_agent(
         question_plan=plan,
         calculations=calculation_records,
         summary_coverage=summary_coverage,
+        scope_choices=scope_choices,
     )
