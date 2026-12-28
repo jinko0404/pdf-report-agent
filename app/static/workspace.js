@@ -308,7 +308,14 @@ function renderAnswer(result) {
     if (!calculation.formulae?.length) continue;
     const details = node("details", "", "calculation");
     details.append(node("summary", "계산 근거"));
-    for (const formula of calculation.formulae) details.append(node("p", formula.expression));
+    for (const formula of calculation.formulae) {
+      const expression = formula.expression.replace(/\d+(?:\.\d+)?/g, number => {
+        const [integer, fraction] = number.split(".");
+        const grouped = integer.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        return fraction === undefined ? grouped : grouped + "." + fraction;
+      });
+      details.append(node("p", expression));
+    }
     message.append(details);
   }
   message.append(...cards);
