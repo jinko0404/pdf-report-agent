@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, BackgroundTasks, File, Form, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from openai import APITimeoutError
 
@@ -15,6 +15,7 @@ from app.agent.summary import summarize_report
 from app.documents.confirmation import (
     ReportNotFound,
     RevisionConflict,
+    delete_report,
     enqueue_confirmation,
     finish_confirmation,
     original_pdf_path,
@@ -146,6 +147,21 @@ def generate_summary(report_id: str, body: SummaryRequest) -> dict | JSONRespons
         "revision": body.revision, "summary": "\n".join(claim["text"] for claim in result.claims),
         "claims": result.claims, "sources": result.sources, "summary_coverage": result.coverage,
     }
+
+
+@router.delete("/reports/{report_id}", status_code=204, response_class=Response)
+def remove_report(report_id: str) -> Response:
+    request_id = uuid4().hex
+    storage = Path(environ.get("REPORT_STORAGE_ROOT", str(DEFAULT_STORAGE)))
+    try:
+        delete_report(report_id, storage)
+    except ReportNotFound:
+        return api_error(404, request_id, "REPORT_NOT_FOUND", "delete", "삭제할 보고서를 찾을 수 없습니다.")
+    except RevisionConflict:
+        return api_error(409, request_id, "REVISION_CONFLICT", "delete", "추출 또는 색인이 끝난 뒤 삭제해 주세요.")
+    except (OSError, RuntimeError, psycopg.Error):
+        return api_error(503, request_id, "STORAGE_UNAVAILABLE", "delete", "보고서 정리에 실패했습니다. 삭제를 다시 시도해 주세요.")
+    return Response(status_code=204)
 
 
 @router.get("/reports/{report_id}/pdf", response_class=FileResponse, response_model=None)
