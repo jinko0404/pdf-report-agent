@@ -163,3 +163,75 @@ def test_report_workspace_browser(browser_server):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert not errors
     print("Reports survive reload; mobile width 390px has no page overflow or JS errors")
+
+
+
+def test_browser_net_income_scope_choice(browser_server):
+    from playwright.sync_api import expect
+
+    browser, url, ids, _ = browser_server
+    page = browser.new_page(viewport={"width": 1280, "height": 960})
+    page.set_default_timeout(15000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    original = DATA / "CJ_2024_Q4_경영실적.pdf"
+    page.locator("#pdf-file").set_input_files({
+        "name": original.name, "mimeType": "application/pdf",
+        "buffer": original.read_bytes() + b"\\n% " + uuid4().hex.encode() + b"\\n",
+    })
+    with page.expect_response(lambda r: r.url.endswith("/api/reports") and r.request.method == "POST") as uploaded:
+        page.get_by_role("button", name="업로드", exact=True).click()
+    assert uploaded.value.status == 202
+    ids.append(uploaded.value.json()["report_id"])
+    expect(page.locator("#review-meta")).to_contain_text("PDF", timeout=30000)
+    page.get_by_role("button", name="확정 및 색인").click()
+    expect(page.locator("#upload-status")).to_contain_text("색인 완료", timeout=45000)
+    expect(page.locator("#reports input[type=checkbox]:checked")).to_have_count(1)
+    expect(page.locator("#reports input[type=checkbox]:checked")).to_have_accessible_name("2024년 4분기 경영실적")
+
+    answers = page.locator("#chat-log .message:not(.user)")
+    question = "CJ 2024년 4분기 당기순이익이 적자로 바뀌었다는데, 전년이랑 비교하면 어때?"
+    for index, basis, expected_values in (
+        (1, "연결 기준", ("1,213", "-129", "-1,342")),
+        (3, "별도 기준", ("89", "137", "+48")),
+    ):
+        page.locator("#question").fill(question)
+        page.get_by_role("button", name="질문 보내기").click()
+        expect(answers).to_have_count(index, timeout=60000)
+        prompt = answers.nth(index - 1)
+        expect(prompt).to_contain_text("연결 기준과 별도 기준 중 어느 쪽")
+        expect(prompt.locator(".scope-choice")).to_have_count(2)
+        expect(prompt.locator(".scope-choice").first).to_contain_text("1,213")
+        expect(prompt.locator(".scope-choice").last).to_contain_text("137")
+        expect(prompt.locator(":scope > .source-card")).to_have_count(0)
+        expect(prompt.get_by_role("link", name="원문 PDF 열기")).to_have_count(0)
+        candidate = prompt.locator(".scope-choice").filter(has=page.get_by_role("button", name=basis, exact=True))
+        candidate.get_by_text("후보 원문", exact=True).click()
+        candidate.locator(".source-card summary").first.click()
+        expect(candidate.get_by_role("link", name="원문 PDF 열기").first).to_be_visible()
+        with page.expect_response(lambda r: r.url.endswith("/messages") and r.request.method == "POST") as selection:
+            prompt.get_by_role("button", name=basis, exact=True).click()
+        payload = selection.value.request.post_data_json
+        assert payload["comparison_choice"]["scope"] == ("consolidated" if index == 1 else "separate")
+        result = selection.value.json()
+        assert result["status"] == "answered", result
+        expect(answers).to_have_count(index + 1)
+        final = answers.nth(index)
+        for text in (basis, "2023년 4분기", "2024년 4분기", *expected_values):
+            expect(final).to_contain_text(text)
+        expect(final.locator(":scope > .source-card")).to_have_count(2)
+        page_number = 13 if index == 1 else 15
+        assert {source["page"] for source in result["sources"]} == {page_number}
+        if index == 1:
+            expect(final).to_contain_text("흑자에서 적자로 전환되어 증감률을 생략했습니다.")
+            assert result["calculations"][0]["omission_reason"] == "negative_comparison"
+            assert result["calculations"][0]["computed"]["rate"] is None
+        else:
+            expect(final).to_contain_text("53.93%")
+        final.get_by_role("button", name="출처 1 보기", exact=True).click()
+        href = final.get_by_role("link", name="원문 PDF 열기").get_attribute("href")
+        assert href.endswith(f"?revision=1#page={page_number}")
+        assert page.request.get(url + href.split("#")[0]).ok
+        print(basis, result["answer"], f"원문 {page_number}쪽·버전 1")
+    assert not errors
