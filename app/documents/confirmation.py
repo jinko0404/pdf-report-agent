@@ -129,14 +129,18 @@ def finish_confirmation(storage: Path, report_id: str, job_id: str, base: int | 
         logger.error("Could not update indexing job %s", job_id)
 
 
-def original_pdf_path(report_id: str, storage: Path) -> Path | None:
+def original_pdf_path(
+    report_id: str, storage: Path, *, revision: int | None = None, target_kind: str = "active",
+) -> Path | None:
     if not re.fullmatch(r"[0-9a-f]{32}", report_id):
         return None
     with connect_database() as conn:
         visible = conn.execute("""
-            SELECT 1 FROM report_agent.reports WHERE report_id = %s AND state <> 'deleting'
+            SELECT active_revision, draft_revision FROM report_agent.reports\n            WHERE report_id = %s AND state <> 'deleting'
             """, (report_id,)).fetchone()
     if not visible:
         return None
+    if revision is not None and visible[0 if target_kind == "active" else 1] != revision:
+        raise RevisionConflict
     path = storage / "reports" / report_id / "original.pdf"
     return path if path.is_file() else None
