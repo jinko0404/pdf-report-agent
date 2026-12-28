@@ -4,9 +4,13 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import psycopg
-from fastapi import APIRouter, BackgroundTasks, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from openai import APITimeoutError
+
+from app.agent.model import create_chat_model
+from app.agent.summary import summarize_report
 
 from app.documents.confirmation import (
     ReportNotFound,
@@ -25,7 +29,7 @@ DEFAULT_STORAGE = Path(__file__).resolve().parents[2] / "storage"
 def api_error(status: int, request_id: str, code: str, stage: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={
         "request_id": request_id,
-        "error": {"code": code, "stage": stage, "message": message, "retryable": status == 503},
+        "error": {"code": code, "stage": stage, "message": message, "retryable": status in {502, 503, 504}},
     })
 
 
@@ -100,11 +104,47 @@ def confirm_report(report_id: str, body: Confirmation, background_tasks: Backgro
     return JSONResponse(status_code=202, content=payload)
 
 
-@router.get("/reports/{report_id}/pdf", response_class=FileResponse, response_model=None)
-def read_original_pdf(report_id: str) -> FileResponse | JSONResponse:
+class SummaryRequest(BaseModel):
+    target_kind: Literal["active", "draft"]
+    revision: Annotated[int, Field(strict=True, gt=0)]
+    mode: Literal["generate", "regenerate"]
+
+
+@router.post("/reports/{report_id}/summary", response_model=None)
+def generate_summary(report_id: str, body: SummaryRequest) -> dict | JSONResponse:
     request_id = uuid4().hex
     try:
-        path = original_pdf_path(report_id, Path(environ.get("REPORT_STORAGE_ROOT", str(DEFAULT_STORAGE))))
+        result = summarize_report(report_id, body.revision, create_chat_model(), kind=body.target_kind)
+    except ReportNotFound:
+        return api_error(404, request_id, "REPORT_NOT_FOUND", "summary", "요약할 보고서를 찾을 수 없습니다.")
+    except RevisionConflict:
+        return api_error(409, request_id, "REVISION_CONFLICT", "summary", "대상 보고서의 버전이 바뀌었습니다.")
+    except (APITimeoutError, TimeoutError):
+        return api_error(504, request_id, "MODEL_TIMEOUT", "summary", "요약 모델 응답 시간이 초과됐습니다.")
+    except (OSError, psycopg.Error):
+        return api_error(503, request_id, "STORAGE_UNAVAILABLE", "summary", "문서 저장소를 사용할 수 없습니다.")
+    except Exception:
+        return api_error(502, request_id, "SUMMARY_FAILED", "summary", "전체 페이지 요약을 완료하지 못했습니다.")
+    return {
+        "request_id": request_id, "report_id": report_id, "target_kind": body.target_kind,
+        "revision": body.revision, "summary": "\n".join(claim["text"] for claim in result.claims),
+        "claims": result.claims, "sources": result.sources, "summary_coverage": result.coverage,
+    }
+
+
+@router.get("/reports/{report_id}/pdf", response_class=FileResponse, response_model=None)
+def read_original_pdf(
+    report_id: str, revision: Annotated[int, Query(gt=0)] | None = None,
+    target_kind: Literal["active", "draft"] = "active",
+) -> FileResponse | JSONResponse:
+    request_id = uuid4().hex
+    try:
+        path = original_pdf_path(
+            report_id, Path(environ.get("REPORT_STORAGE_ROOT", str(DEFAULT_STORAGE))),
+            revision=revision, target_kind=target_kind,
+        )
+    except RevisionConflict:
+        return api_error(409, request_id, "REVISION_CONFLICT", "pdf_lookup", "출처 버전이 바뀌었습니다.")
     except (psycopg.Error, OSError):
         return api_error(503, request_id, "STORAGE_UNAVAILABLE", "pdf_lookup", "문서 저장소를 사용할 수 없습니다.")
     if path is None:
