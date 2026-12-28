@@ -201,3 +201,47 @@ def test_hybrid_search_ranks_sources_respects_empty_scope_and_falls_back(client,
     assert fallback_body["search_mode"] == "keyword", fallback_body
     assert fallback_body["degraded"] is True
     assert fallback_body["pages"]
+
+
+
+def test_delete_report_retries_cleanup_and_allows_reregistration(client, monkeypatch):
+    from app.documents import confirmation
+
+    http, storage, dsn = client
+    content = SAMPLE.read_bytes() + b"\\n\\n% delete regression\\n"
+    accepted = upload(http, content)
+    assert accepted.status_code == 202
+    rid = accepted.json()["report_id"]
+    url = f"/api/reports/{rid}"
+    with psycopg.connect(dsn) as db:
+        db.execute("UPDATE report_agent.reports SET state='extracting' WHERE report_id=%s", (rid,))
+    assert http.delete(url).status_code == 409
+    with psycopg.connect(dsn) as db:
+        db.execute("UPDATE report_agent.reports SET state='review' WHERE report_id=%s", (rid,))
+    indexed = http.post(url + "/confirm", json={"base_revision": None, "draft_revision": 1})
+    assert indexed.status_code == 202
+    assert http.get(f"/api/jobs/{indexed.json()['job_id']}").json()["state"] == "completed"
+    assert http.get(url + "/pdf").status_code == 200
+    assert (storage / "reports" / rid / "v1.json").is_file()
+
+    def blocked(*args):
+        raise PermissionError("simulated locked PDF")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(confirmation, "rmtree", blocked)
+        assert http.delete(url).status_code == 503
+    assert http.get(url + "/pdf").status_code == 404
+    assert all(row["report_id"] != rid for row in http.get("/api/reports").json()["items"])
+    assert http.delete(url).status_code == 204
+    assert not (storage / "reports" / rid).exists()
+    assert http.delete(url).status_code == 404
+    with psycopg.connect(dsn) as db:
+        for name in ("reports", "report_versions", "metric_cells", "chunks"):
+            assert db.execute(
+                psycopg.sql.SQL("SELECT 1 FROM report_agent.{} WHERE report_id=%s").format(
+                    psycopg.sql.Identifier(name)
+                ), (rid,)
+            ).fetchone() is None
+    assert http.get(f"/api/jobs/{accepted.json()['job_id']}").status_code == 200
+    again = upload(http, content)
+    assert again.status_code == 202 and again.json()["report_id"] != rid
