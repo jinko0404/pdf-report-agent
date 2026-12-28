@@ -57,9 +57,11 @@ def live_agent_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     import app.api.sessions as sessions_api
     import app.documents.confirmation as confirmation
+    import app.agent.comparison as comparison
     import app.documents.registration as registration
     import app.documents.search as document_search
 
+    monkeypatch.setattr(comparison, "connect_database", transactional_connection)
     monkeypatch.setattr(registration, "connect_database", transactional_connection)
     monkeypatch.setattr(confirmation, "connect_database", transactional_connection)
     monkeypatch.setattr(document_search, "connect_database", transactional_connection)
@@ -267,7 +269,11 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
             )
             assert plan.baseline_policy == "unspecified"
         if case in {"QU-01", "QU-02"}:
-            assert observed.tool_calls == [] and body["calculations"] == []
+            assert "calculate_metrics" not in observed.tool_calls
+            if case == "QU-01":
+                assert body["calculations"][0]["deferred_reason"] == "no_compatible_pair"
+            else:
+                assert observed.tool_calls == [] and body["calculations"] == []
         else:
             assert observed.tool_calls == ["search_reports"] and body["sources"]
             assert {source["report_id"] for source in body["sources"]} == {report_id}
