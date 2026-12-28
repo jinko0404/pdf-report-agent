@@ -18,7 +18,7 @@ class ReportQuestion(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     intent: Literal["search_reports", "search_contents", "summarize_report", "compare",
-                    "calculate", "get_source", "clarify", "unsupported"]
+                    "calculate", "reconcile", "get_source", "clarify", "unsupported"]
     query: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     issuer: str | None = Field(default=None, max_length=100)
     company: str | None = Field(default=None, max_length=100, description="실적 주체. 비교 시 필수이며 발행사와 같아도 입력한다.")
@@ -37,6 +37,9 @@ class ReportQuestion(BaseModel):
         """Return a server-owned stop message when inputs are missing or inconsistent."""
         for field in ("issuer", "company"):
             value = getattr(self, field)
+            if field == "company" and value and value.strip() == "올리브영":
+                self.company = "CJ올리브영"
+                continue
             if value and re.sub(r"\s+", "", value).casefold() in {"cj", "cj그룹", "cj주식회사", "(주)cj"}:
                 setattr(self, field, "CJ")
         if self.intent == "clarify":
@@ -48,10 +51,29 @@ class ReportQuestion(BaseModel):
             for period in [*self.data_periods, self.target_period, self.baseline_period] if period
         ):
             return "needs_clarification", "연간, 분기, 누계 중 어느 기간의 수치를 사용할까요?"
+        if self.intent in {"calculate", "reconcile"}:
+            if not self.company or not self.target_period or not self.metric_keys:
+                return "needs_clarification", "회사, 지표와 대상 기간을 알려 주세요."
+            if self.intent == "calculate" and set(self.metric_keys) != {"operating_margin"}:
+                return "needs_clarification", "단일 기간에서 계산할 영업이익률과 집계 범위를 확인해 주세요."
         if self.intent != "compare":
             return None, None
+        # The model may represent two explicit periods as a filter list.
+        # Use chronological order only when it did not specify a direction.
+        periods = sorted(set(self.data_periods))
+        if self.comparison_period in {"custom", "unspecified"} and len(periods) == 2:
+            if not self.target_period and not self.baseline_period:
+                self.baseline_period, self.target_period = periods
+            elif not self.baseline_period and self.target_period in periods:
+                self.baseline_period = next(p for p in periods if p != self.target_period)
+            elif not self.target_period and self.baseline_period in periods:
+                self.target_period = next(p for p in periods if p != self.baseline_period)
+            if {self.baseline_period, self.target_period} == set(periods):
+                self.comparison_period = "custom"
         if not self.company or not self.metric_keys or not self.target_period:
             return "needs_clarification", "비교할 회사, 지표와 대상 기간을 알려 주세요."
+        if self.baseline_period and ("-Q" in self.baseline_period) != ("-Q" in self.target_period):
+            return "needs_clarification", "같은 기간 유형의 수치를 비교할 수 있도록 분기 또는 연간을 지정해 주세요."
         target = self.target_period
         expected = None
         if self.comparison_period == "yoy":
