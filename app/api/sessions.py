@@ -150,6 +150,6 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             "answer": reply.answer,
             "claims": reply.claims,
             "sources": reply.sources,
-            "calculations": [],
+            "calculations": reply.calculations,
             "summary_coverage": None,
         }
