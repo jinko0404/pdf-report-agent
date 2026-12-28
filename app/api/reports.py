@@ -20,7 +20,9 @@ from app.documents.confirmation import (
     original_pdf_path,
 )
 
-from app.documents.registration import InvalidPDF, finish_registration, get_job, get_report_view, register_upload
+from app.documents.registration import (
+    InvalidPDF, finish_registration, get_job, get_report_view, list_report_summaries, register_upload,
+)
 
 router = APIRouter(prefix="/api")
 DEFAULT_STORAGE = Path(__file__).resolve().parents[2] / "storage"
@@ -31,6 +33,20 @@ def api_error(status: int, request_id: str, code: str, stage: str, message: str)
         "request_id": request_id,
         "error": {"code": code, "stage": stage, "message": message, "retryable": status in {502, 503, 504}},
     })
+
+
+@router.get("/reports", response_model=None)
+def list_reports(
+    report_periods: Annotated[list[str] | None, Query(max_length=100)] = None,
+    state: Literal["extracting", "review", "indexing", "ready", "failed", "deleting"] | None = None,
+    sort: Literal["report_period_desc", "published_at_desc"] = "report_period_desc",
+) -> dict | JSONResponse:
+    request_id = uuid4().hex
+    try:
+        items = list_report_summaries(report_periods, state, sort)
+    except psycopg.Error:
+        return api_error(503, request_id, "STORAGE_UNAVAILABLE", "report_list", "보고서 목록을 읽을 수 없습니다.")
+    return {"request_id": request_id, "items": items}
 
 
 @router.post("/reports", status_code=202)
