@@ -1,14 +1,83 @@
 <!doctype html>
 <html lang="ko">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>보고서 분석 AI 에이전트</title>
-  </head>
-  <body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>보고서 분석실</title>
+  <link rel="stylesheet" href="/static/workspace.css">
+  <script type="module" src="/static/workspace.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">R</span> 보고서 분석실</a>
+    <span class="mast-label">PDF 분석 워크스페이스</span>
+  </header>
+  <div class="workspace">
+    <aside class="library" aria-labelledby="library-title">
+      <div class="section-heading">
+        <h2 id="library-title">보고서</h2>
+        <button id="refresh" type="button" class="quiet">새로고침</button>
+      </div>
+      <form id="upload-form" class="upload">
+        <label for="pdf-file">PDF 등록</label>
+        <input id="pdf-file" name="file" type="file" accept=".pdf,application/pdf" required>
+        <button type="submit" class="primary">업로드</button>
+        <p id="upload-status" role="status"></p>
+      </form>
+      <p class="eyebrow list-label">문서 보관함</p>
+      <ul id="reports" class="report-list"></ul>
+      <p id="library-status" role="status" class="muted"></p>
+    </aside>
     <main>
-      <h1>보고서 분석 AI 에이전트</h1>
-      <p>FastAPI 서버가 실행 중입니다.</p>
+      <div class="intro">
+        <h1>보고서 분석</h1>
+        <p>PDF를 등록하고 관심 보고서를 선택해 실적과 변동 요인을 확인하세요.</p>
+      </div>
+      <section id="review" hidden aria-labelledby="review-title">
+        <div class="section-heading">
+          <h2 id="review-title">추출 검토</h2>
+          <button id="close-review" type="button" class="quiet">닫기</button>
+        </div>
+        <p id="review-meta" class="muted"></p>
+        <div id="review-sample"></div>
+        <button id="confirm-report" type="button" class="primary">확정 및 색인</button>
+        <p id="review-status" role="status"></p>
+      </section>
+      <section class="workbench" aria-labelledby="workbench-title">
+        <div class="section-heading">
+          <h2 id="workbench-title">분석</h2>
+          <span class="scope" id="scope-status" aria-live="polite">확정 문서 전체</span>
+        </div>
+        <div class="mode-bar" aria-label="분석 기능">
+          <button id="show-chat" class="quiet" aria-controls="chat-panel" aria-pressed="true">대화</button>
+          <button id="show-search" class="quiet" aria-controls="search-panel" aria-pressed="false">검색</button>
+        </div>
+        <div id="chat-panel">
+          <div class="actions">
+            <button id="summarize" type="button" class="secondary" disabled>선택 보고서 요약</button>
+            <button id="compare" type="button" class="secondary" disabled>선택 보고서 비교</button>
+            <button id="new-chat" type="button" class="quiet">새 대화</button>
+          </div>
+          <p id="chat-help" class="muted">요약은 한 편, 비교는 서로 다른 두 분기 보고서를 선택하세요.</p>
+          <div id="chat-log" class="chat-log" role="log" aria-label="분석 대화" aria-live="polite"></div>
+          <form id="chat-form" class="entry">
+            <label class="sr-only" for="question">보고서 질문</label>
+            <textarea id="question" rows="2" maxlength="4000" placeholder="예: 2025년 4분기 연결 영업이익이 직전 분기보다 얼마나 늘었어?" required></textarea>
+            <button type="submit" class="primary">질문 보내기</button>
+          </form>
+          <p id="chat-status" class="status-line" role="status"></p>
+        </div>
+        <div id="search-panel" hidden>
+          <form id="search-form" class="entry">
+            <label class="sr-only" for="search-query">보고서 검색어</label>
+            <input id="search-query" type="search" maxlength="1000" placeholder="예: 연결 영업이익 또는 수익성 개선" required>
+            <button type="submit" class="primary">검색 실행</button>
+          </form>
+          <p id="search-status" class="status-line" role="status"></p>
+          <div id="search-results"></div>
+        </div>
+      </section>
     </main>
-  </body>
+  </div>
+</body>
 </html>
