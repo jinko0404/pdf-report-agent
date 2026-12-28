@@ -27,6 +27,7 @@
       <p class="eyebrow list-label">문서 보관함</p>
       <ul id="reports" class="report-list"></ul>
       <p id="library-status" role="status" class="muted"></p>
+      <button id="retry-delete" type="button" class="quiet" hidden>삭제 다시 시도</button>
     </aside>
     <main>
       <div class="intro">
@@ -47,6 +48,7 @@
         <div class="section-heading">
           <h2 id="workbench-title">분석</h2>
           <span class="scope" id="scope-status" aria-live="polite">확정 문서 전체</span>
+          <button id="use-all" type="button" class="quiet" hidden>전체 문서로 전환</button>
         </div>
         <div class="mode-bar" aria-label="분석 기능">
           <button id="show-chat" class="quiet" aria-controls="chat-panel" aria-pressed="true">대화</button>

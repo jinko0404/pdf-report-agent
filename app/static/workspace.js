@@ -8,6 +8,7 @@ const node = (tag, text = "", cls = "") => {
 const selected = new Set();
 const labels = {extracting:"추출 중", review:"검토 대기", indexing:"색인 중", ready:"검색 가능", failed:"처리 실패"};
 let reports = [], draft = null, session = null, chatting = false, reviewing = false;
+let deleting = false, retryDelete = null, selectionLost = false;
 
 function status(id, message, error = false) {
   $(id).textContent = message;
@@ -16,6 +17,7 @@ function status(id, message, error = false) {
 
 async function api(path, options) {
   const response = await fetch("/api" + path, options);
+  if (response.status === 204) return null;
   const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error?.message || "요청을 처리하지 못했습니다.");
@@ -34,12 +36,13 @@ const reportUrl = id => "/reports/" + encodeURIComponent(id);
 
 function controls() {
   const entries = chosen();
-  $("scope-status").textContent = entries.length ? "선택 문서 " + entries.length + "편" : "확정 문서 전체";
+  $("use-all").hidden = !selectionLost;
+  $("scope-status").textContent = selectionLost ? "보고서 다시 선택 필요" : entries.length ? "선택 문서 " + entries.length + "편" : "확정 문서 전체";
   $("summarize").disabled = chatting || entries.length !== 1;
   $("compare").disabled = chatting || entries.length !== 2 || entries.some(r => !r.report_period)
     || entries[0].report_period === entries[1].report_period;
   $("new-chat").disabled = chatting;
-  $("chat-form").querySelector("button").disabled = chatting;
+  $("chat-form").querySelector("button").disabled = chatting || selectionLost;
   $("question").disabled = chatting;
 }
 
@@ -63,7 +66,10 @@ function renderLibrary() {
       checkbox.type = "checkbox";
       checkbox.checked = selected.has(report.report_id);
       checkbox.addEventListener("change", () => {
-        if (checkbox.checked) selected.add(report.report_id);
+        if (checkbox.checked) {
+          selectionLost = false;
+          selected.add(report.report_id);
+        }
         else selected.delete(report.report_id);
         controls();
       });
@@ -80,6 +86,16 @@ function renderLibrary() {
       actions.append(button);
     }
     if (report.active_revision) actions.append(pdfLink(report, "PDF 열기"));
+    const remove = node("button", "삭제", "quiet danger");
+    remove.type = "button";
+    remove.setAttribute("aria-label", title + " 삭제");
+    remove.disabled = deleting || ["extracting", "indexing"].includes(report.state);
+    remove.addEventListener("click", () => {
+      if (window.confirm('"' + title + '" 보고서를 삭제할까요? 앱에 등록된 PDF와 분석 데이터가 삭제됩니다.')) {
+        deleteReport(report);
+      }
+    });
+    actions.append(remove);
     item.append(actions);
     return item;
   });
@@ -92,12 +108,48 @@ async function refresh() {
   try {
     reports = (await api("/reports")).items;
     const active = new Set(reports.filter(r => r.active_revision).map(r => r.report_id));
+    const hadSelection = selected.size > 0;
     for (const id of selected) if (!active.has(id)) selected.delete(id);
+    if (hadSelection && !selected.size) selectionLost = true;
     renderLibrary();
   } catch (error) {
     status("library-status", error.message, true);
   }
 }
+
+async function deleteReport(report) {
+  if (deleting) return;
+  deleting = true;
+  retryDelete = null;
+  $("retry-delete").hidden = true;
+  renderLibrary();
+  status("library-status", "보고서를 삭제하는 중입니다.");
+  let error = null;
+  try {
+    await api(reportUrl(report.report_id), { method: "DELETE" });
+    if (draft?.report_id === report.report_id) {
+      draft = null;
+      $("review").hidden = true;
+      $("confirm-report").disabled = true;
+    }
+  } catch (failure) {
+    error = failure;
+    if (!error.code || error.code === "STORAGE_UNAVAILABLE") {
+      retryDelete = report;
+      $("retry-delete").hidden = false;
+    }
+  } finally {
+    deleting = false;
+    await refresh();
+    status("library-status", error?.message || "보고서를 삭제했습니다.", Boolean(error));
+  }
+}
+
+$("retry-delete").addEventListener("click", () => { if (retryDelete) deleteReport(retryDelete); });
+$("use-all").addEventListener("click", () => {
+  selectionLost = false;
+  controls();
+});
 
 async function waitForJob(id, statusId, pending) {
   for (let attempt = 0; attempt < 180; attempt += 1) {
@@ -168,6 +220,7 @@ $("upload-form").addEventListener("submit", async event => {
     const report = reports.find(r => r.report_id === data.report_id);
     if (report?.draft_revision) await openReview(report.report_id);
     else if (report?.active_revision) {
+      selectionLost = false;
       selected.add(report.report_id);
       renderLibrary();
     }
@@ -194,6 +247,7 @@ $("confirm-report").addEventListener("click", async () => {
     await waitForJob(data.job_id, "review-status", "확정 및 색인");
     await refresh();
     if (reports.some(r => r.report_id === report.report_id && r.active_revision)) {
+      selectionLost = false;
       selected.add(report.report_id);
       renderLibrary();
     }
@@ -245,6 +299,10 @@ $("search-form").addEventListener("submit", async event => {
   event.preventDefault();
   const query = $("search-query").value.trim();
   if (!query) return;
+  if (selectionLost) {
+    status("search-status", "보고서를 다시 선택하거나 전체 문서로 전환해 주세요.", true);
+    return;
+  }
   const button = event.currentTarget.querySelector("button");
   button.disabled = true;
   $("search-results").replaceChildren();
@@ -318,12 +376,42 @@ function renderAnswer(result) {
     }
     message.append(details);
   }
-  message.append(...cards);
+  if (result.scope_choices?.length) {
+    const picker = node("div", "", "scope-choices");
+    for (const choice of result.scope_choices) {
+      const group = node("section", "", "scope-choice");
+      const button = node("button", choice.label, "secondary");
+      button.type = "button";
+      button.addEventListener("click", () => {
+        if (message !== $("chat-log").lastElementChild) {
+          status("chat-status", "이전 선택지입니다. 비교 질문을 다시 보내 주세요.", true);
+          return;
+        }
+        sendQuestion(choice.label, {request_id: result.request_id, scope: choice.scope});
+      });
+      group.append(button, node("p", choice.preview, "muted"));
+      const evidence = node("details");
+      evidence.append(node("summary", "후보 원문"));
+      for (const id of choice.source_ids) {
+        const source = result.sources.find(item => item.id === id);
+        if (source) evidence.append(sourceCard(source, [source.title, source.page + "쪽", source.excerpt].join(" · ")));
+      }
+      group.append(evidence);
+      picker.append(group);
+    }
+    message.append(picker);
+  } else {
+    message.append(...cards);
+  }
   $("chat-log").append(message);
 }
 
-async function sendQuestion(question) {
+async function sendQuestion(question, comparisonChoice = null) {
   if (chatting || !question) return;
+  if (selectionLost) {
+    status("chat-status", "보고서를 다시 선택하거나 전체 문서로 전환해 주세요.", true);
+    return;
+  }
   const scope = [...selected];
   chatting = true;
   controls();
@@ -333,6 +421,7 @@ async function sendQuestion(question) {
     if (!session) session = (await post("/sessions", {})).session_id;
     const result = await post("/sessions/" + encodeURIComponent(session) + "/messages", {
       question, scope_mode:scope.length ? "selected" : "all", report_ids:scope,
+      ...(comparisonChoice ? {comparison_choice: comparisonChoice} : {}),
     });
     renderAnswer(result);
     status("chat-status", {

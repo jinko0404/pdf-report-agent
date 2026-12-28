@@ -81,3 +81,22 @@ textarea { resize: vertical; }
   .mast-label { display: none; }
   .entry { flex-direction: column; }
 }
+
+.danger { color: #992921; }
+.danger:hover:not(:disabled) { background: #fff0ed; }
+
+.scope-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.scope-choice {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f7f9f6;
+}
+.scope-choice p { margin-top: 6px; }
+.scope-choice > details { margin-top: 7px; }
+.scope-choice summary { cursor: pointer; }
