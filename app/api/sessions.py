@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 from app.agent.model import AgentConfigurationError
 from app.agent.runtime import run_report_agent
 from app.agent.sessions import create_session, get_session
+from app.agent.summary import SummaryFailed
+from app.documents.confirmation import ReportNotFound, RevisionConflict
 from app.storage.database import connect_database
 
 router = APIRouter(prefix="/api")
@@ -99,6 +101,7 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
         return _error(422, request_id, "INVALID_REQUEST", "request_validation", "전체 문서 범위에는 report_ids를 함께 지정할 수 없습니다.")
 
     with session.lock:
+        previous_scope = (session.scope_mode, session.report_ids)
         if body.scope_mode == "all":
             session.scope_mode, session.report_ids = "all", None
         elif body.scope_mode == "selected":
@@ -121,7 +124,15 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
                 return _needs_selection(request_id, session.report_ids)
 
         try:
-            reply = run_report_agent(body.question, session.history, session.report_ids)
+            scope_changed = previous_scope != (session.scope_mode, session.report_ids)
+            reply = run_report_agent(
+                body.question, session.history, session.report_ids, session.previous_sources,
+                scope_changed=scope_changed,
+            )
+        except (RevisionConflict, ReportNotFound):
+            return _error(409, request_id, "REVISION_CONFLICT", "source_validation", "보고서 버전이 바뀌었습니다. 최신 보고서로 다시 질문해 주세요.")
+        except SummaryFailed:
+            return _error(502, request_id, "SUMMARY_FAILED", "summary", "보고서의 전체 페이지 요약을 완료하지 못했습니다.")
         except AgentConfigurationError:
             return _error(502, request_id, "MODEL_FAILED", "agent_configuration", "AI 에이전트 설정을 확인할 수 없습니다.")
         except (APITimeoutError, TimeoutError):
@@ -142,6 +153,8 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             return _error(503, request_id, "STORAGE_UNAVAILABLE", "source_validation", "답변 근거의 버전을 확인할 수 없습니다.")
 
         session.history = reply.history
+        if reply.status in {"answered", "partial"}:
+            session.previous_sources = reply.sources
         scope = _scope_versions(session.scope_mode, session.report_ids, reply.sources, selected_versions)
         return {
             "request_id": request_id,
@@ -151,5 +164,5 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             "claims": reply.claims,
             "sources": reply.sources,
             "calculations": reply.calculations,
-            "summary_coverage": None,
+            "summary_coverage": reply.summary_coverage,
         }
