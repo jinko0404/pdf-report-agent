@@ -196,6 +196,8 @@ Psycopg 어댑터가 질의 벡터를 바인딩한다. MVP는 HNSW·IVFFlat 인�
 | `calculations[]` | 검증된 입력 셀과 출처 ID, 비교 기간과 기준 정책, 실제 수행한 계산식, 계산 결과와 원문 공시율, 전환 상태, 보류·생략 사유 |
 | `summary_coverage` | 전체 요약의 처리한 쪽과 대상 문서 버전. MVP에서 묶음 일부가 실패하면 성공 응답 대신 오류를 반환한다. |
 
+채팅 요청의 자연어는 내부 Pydantic 스키마로 검증한다. 질문 해석 결과는 실행 내부 기록에 두며 공개 응답 필드는 위 표와 같다. 세션의 문서 범위와 질문에서 확인한 기간·발행사 조건의 교집합을 조회한다. 기준 기간이 불명확하거나 충돌하면 `needs_clarification`을 반환한다. 의도는 확인되었으나 연결된 도구가 없는 경우 `insufficient_evidence`와 기능 안내를 반환한다.
+
 모델이 전달한 숫자를 계산 입력으로 사용하지 않는다. `compare_reports`가 정렬한 셀 쌍을 `calculate_metrics`가 현재 버전과 비교 가능성을 검증한 뒤 계산한다. 전년 동기와 전 분기를 구분하고, 비교 의도 및 기준값 선택 조합은 아키텍처 6.3절을 따른다.
 
 계산 항목의 형식은 다음과 같다. 수치는 십진 문자열로 직렬화하고 수치와 단위를 분리한다. `formulae[]`에는 실제 수행한 연산만 `operation`과 `expression`으로 기록한다. 원문 공시율은 `disclosed_rate`에 원문 표시 문자열과 출처 ID로 저장한다. 재계산 비율은 `computed.rate`에 표시 정밀도까지 담는다. 0 기준이나 적자 전환으로 비율을 생략한 경우 `computed.rate=null`과 `omission_reason`을 반환한다. 비교 불가능으로 보류되면 `status=deferred`, `formulae=[]`, `computed=null`, `deferred_reason`을 반환한다.
