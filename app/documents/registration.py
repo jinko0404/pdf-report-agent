@@ -90,6 +90,22 @@ def get_job(job_id: str) -> dict | None:
             return cursor.fetchone()
 
 
+def list_report_summaries(
+    report_periods: list[str] | None, state: str | None, sort: str,
+) -> list[dict]:
+    with connect_database() as conn, conn.cursor(row_factory=dict_row) as cursor:
+        return cursor.execute("""
+            SELECT report_id, title, issuer, report_period, published_at, published_precision,
+                   state, active_revision, draft_revision
+            FROM report_agent.reports
+            WHERE state <> 'deleting'
+              AND (%(periods)s::text[] IS NULL OR report_period = ANY(%(periods)s::text[]))
+              AND (%(state)s::text IS NULL OR state = %(state)s)
+            ORDER BY CASE WHEN %(sort)s = 'published_at_desc' THEN published_at END DESC NULLS LAST,
+                     report_period DESC NULLS LAST, created_at DESC, report_id
+            """, {"periods": report_periods, "state": state, "sort": sort}).fetchall()
+
+
 def get_report_view(
     report_id: str, view: str, storage: Path, *, expected_revision: int | None = None,
 ) -> dict | None:
