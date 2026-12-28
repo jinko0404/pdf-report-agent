@@ -4,6 +4,7 @@ import os
 import re
 from hashlib import sha256
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -127,6 +128,35 @@ def finish_confirmation(storage: Path, report_id: str, job_id: str, base: int | 
                     """, (Jsonb(error), job_id))
     except psycopg.Error:
         logger.error("Could not update indexing job %s", job_id)
+
+
+def delete_report(report_id: str, storage: Path) -> None:
+    if not re.fullmatch(r"[0-9a-f]{32}", report_id):
+        raise ReportNotFound
+
+    # Hide the document before touching files. Workers own extracting/indexing reports.
+    with connect_database() as conn:
+        report = _lock_report(conn, report_id)
+        if report is None:
+            raise ReportNotFound
+        if report[0] in {"extracting", "indexing"}:
+            raise RevisionConflict
+        conn.execute("""
+            UPDATE report_agent.reports SET state = 'deleting', updated_at = now()
+            WHERE report_id = %s AND state <> 'deleting'
+            """, (report_id,))
+
+    # Serialize retries. A cleanup error leaves the committed deleting state in place.
+    with connect_database() as conn:
+        if _lock_report(conn, report_id) is None:
+            return
+        directory = storage.resolve() / "reports" / report_id
+        if directory.parent.resolve() != directory.parent or directory.resolve() != directory or directory.is_symlink():
+            raise OSError("Invalid report storage path")
+        if directory.exists():
+            rmtree(directory)
+        # Version, chunk, period and cell rows cascade. Keep completed job records.
+        conn.execute("DELETE FROM report_agent.reports WHERE report_id = %s", (report_id,))
 
 
 def original_pdf_path(
