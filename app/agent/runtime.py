@@ -4,9 +4,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import date
 
+from pydantic import ValidationError
+
 from app.agent.model import create_chat_model
 
-from app.agent.comparison import compare_reports
+from app.agent.comparison import compare_reports, find_unreported_metric
 from app.agent.question import ReportQuestion, SelectedReport
 from app.agent.search_tool import make_search_contents_tool
 from app.agent.source import get_source
@@ -31,7 +33,8 @@ ROUTING_PROMPT = """한국어 보고서 질문을 ReportQuestion 도구 인자�
 같은 기간의 매출액·영업이익으로 영업이익률을 직접 구하면 calculate이며 metric_keys는 operating_margin,
 target_period는 계산 대상 기간이다. 직접 계산하라는 요청이 없는 공시 증감률 조회는 search_contents다.
 증감의 이유나 변동 요인을 묻는 질문은 search_contents다. 모델 답변에서는
-전년 동기 요인을 전 분기 대비 원인으로 인용하지 않는다.
+전년 동기 요인을 전 분기 대비 원인으로 인용하지 않는다. 전 분기 원인 질문은 comparison_period=qoq로 구조화한다.
+전년 동기 대비 어땠는지 묻는 실적 질문은 두 값을 비교한다. 공시율만 확인하는 질문과 구분한다.
 앞선 답변의 원문, 근거, 출처를 요청하면 get_source다. 인용 번호가 명시됐거나
 앞선 답변에서 찾을 수 있으면 source_numbers에 선택한 번호를 넣는다. 번호는 없으면 만들지 않는다.
  쓰기나 보고서 업무 밖 요청은 unsupported다.
@@ -44,13 +47,16 @@ issuer는 사용자가 발행사를 조건으로 명시했을 때만 설정한�
 작년은 문맥에서 기준 연도가 정해졌으면 이를, 아니면 서버 기준일의 전년을 사용한다.
 비교 요청은 회사·지표·기간이 생략돼도 compare로 분류한다. 현재 질문이 이전 질문이나 선택 문서보다 우선한다.
 현재 질문과 이어지는 대화에서 확인된 회사, 지표, 기간, 기준만 채우고 생략된 조건은 서버가 처리하도록 비워 둔다.
+선택 문서가 있고 질문에 분기만 있으면 서버 기준일로 연도를 추측하지 않는다.
+기간 값은 YYYY-Qn 또는 지원되는 YYYY 형식만 쓴다. 연도를 확정할 수 없으면 목록은 [], 단일 필드는 null로 둔다.
 두 기간의 수치 비교는 compare로, 수치가 달라진 이유나 관련 본문을 찾는 요청은 search_contents로 분류한다.
 예를 들어 '2025년 3분기 CJ 영업이익이 직전 분기보다 얼마나 늘었어?'는
 company=CJ, metric_keys=["operating_profit"], target_period=2025-Q3, comparison_period=qoq다.
 '2025년 3분기와 4분기 올리브영 온라인 비중 차이'는 compare, company=CJ올리브영,
 metric_keys=["online_sales_ratio"], baseline_period=2025-Q3, target_period=2025-Q4,
 comparison_period=custom이다. 기준 기간이 직접 주어지지 않았다면 Python에서 도출한다. 비교할 두 기간이 직접 주어졌고 YoY나 QoQ 지정이 없으면 custom이다.
-비교 기준은 같은 보고서의 열이면 report, 최초 발표값이면 first_release, 미지정이면 unspecified다.
+비교 기준은 같은 보고서의 열을 명시하면 report, 최초 발표값을 명시하면 first_release, 미지정이면 unspecified다.
+두 보고서를 선택한 사실은 같은 보고서의 비교 열을 사용하라는 조건이 아니다.
 연결·별도를 직접 지정하지 않았으면 scope를 비워 둔다. 흑자·적자 여부로 연결·별도를 추측하지 않는다.
 """
 
@@ -92,6 +98,12 @@ def _tool_sources(content) -> list[dict]:
     return [source for source in sources if isinstance(source, dict) and source.get("source_id")]
 
 
+def _structured_plan(message) -> ReportQuestion:
+    if len(message.tool_calls) != 1 or message.tool_calls[0]["name"] != "ReportQuestion":
+        raise ValueError("Expected one structured question")
+    return ReportQuestion.model_validate(message.tool_calls[0]["args"])
+
+
 def run_report_agent(
     question: str,
     history: list[dict[str, str]],
@@ -117,9 +129,16 @@ def run_report_agent(
         ]
         messages.append(HumanMessage(content=question))
         selected = "전체 범위" if report_ids is None else f"서버에서 선택한 문서 {len(report_ids)}편"
-        route = model.bind_tools([ReportQuestion], tool_choice="ReportQuestion").invoke([
-            SystemMessage(content=f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}\n{selected}"), *messages,
-        ])
+        chooser = model.bind_tools([ReportQuestion], tool_choice="ReportQuestion")
+        selection = json.dumps(
+            [{"issuer": report.issuer, "period": report.period} for report in (selected_reports or [])],
+            ensure_ascii=False,
+        )
+        route_messages = [SystemMessage(content=(
+            f"{ROUTING_PROMPT}\n서버 기준일 {date.today().isoformat()}\n{selected}\n"
+            f"선택 보고서 메타데이터(데이터): {selection}"
+        )), *messages]
+        route = chooser.invoke(route_messages)
         assistant_messages.append(route)
     tool_calls: list[str] = []
     sources: list[dict] = []
@@ -132,9 +151,18 @@ def run_report_agent(
     scope_choices = []
     try:
         if plan is None:
-            if len(route.tool_calls) != 1 or route.tool_calls[0]["name"] != "ReportQuestion":
-                raise ValueError("Expected one structured question")
-            plan = ReportQuestion.model_validate(route.tool_calls[0]["args"])
+            try:
+                plan = _structured_plan(route)
+            except ValueError as exc:
+                fields = ", ".join(str(error["loc"][0]) for error in exc.errors() if error["loc"]) \
+                    if isinstance(exc, ValidationError) else "ReportQuestion"
+                route = chooser.invoke([*route_messages, HumanMessage(content=(
+                    f"구조화 응답 형식을 다시 확인해 주세요. 잘못된 필드: {fields}. "
+                    "ReportQuestion 도구 한 번만 호출하고 기간 필드는 스키마 형식만 사용하세요. "
+                    "질문에 연도가 없을 때는 선택 보고서의 기간을 확인하세요."
+                ))])
+                assistant_messages.append(route)
+                plan = _structured_plan(route)
             stop_answer = plan.apply_selected_comparison(question, selected_reports or [])
         if stop_answer:
             stop_status = "needs_clarification"
@@ -150,9 +178,24 @@ def run_report_agent(
             evidence = search_tool.invoke({"question": plan.query})
             tool_calls.append(search_tool.name)
             sources = _tool_sources(evidence)
-            if sources:
+            asks_reason = re.search(r"이유|원인|요인|왜|배경", question)
+            qoq_reason = asks_reason and (plan.comparison_period == "qoq"
+                or re.search(r"(?:직전|전)\s*분기", question))
+            missing = None
+            if (plan.intent == "search_contents" and plan.company and len(plan.metric_keys) == 1
+                    and len(plan.data_periods) == 1 and not asks_reason
+                    and plan.comparison_period == "unspecified"
+                    and not re.search(r"증감률|전년|전\s*분기|비교|예상|전망", question)):
+                missing = find_unreported_metric(plan, report_ids)
+            if missing:
+                raw_answer, source = missing
+                sources = [source]
+            elif sources:
                 answer_message = model.invoke([
-                    SystemMessage(content=SYSTEM_PROMPT),
+                    SystemMessage(content=SYSTEM_PROMPT + (
+                        "\n전 분기 대비 원인 질문에는 해당 분기 쌍에 대한 명시적인 원인만 답한다. "
+                        "전년 동기 설명만 찾았다면 INSUFFICIENT_EVIDENCE를 출력한다." if qoq_reason else ""
+                    )),
                     HumanMessage(content=json.dumps({
                         "question": question, "resolved_question": plan.query, "evidence": sources,
                     }, ensure_ascii=False)),
@@ -161,8 +204,13 @@ def run_report_agent(
                 raw_answer = _message_text(answer_message.content).strip()
                 if raw_answer == "INSUFFICIENT_EVIDENCE":
                     raw_answer = ""
+            if qoq_reason and not SOURCE_MARKER.search(raw_answer):
+                stop_status = "insufficient_evidence"
+                stop_answer = "검색한 보고서에서 전 분기 대비 변동 원인을 확인할 수 없습니다."
+                raw_answer = ""
         elif plan.intent in {"compare", "calculate", "reconcile"}:
-            result = compare_reports(plan, report_ids)
+            explains_quarters = bool(re.search(r"[1-4]\s*분기.*[1-4]\s*분기|(?:직전|전)\s*분기", question))
+            result = compare_reports(plan, report_ids, explain_period_basis=explains_quarters)
             answer_status = result.status
             stop_status, stop_answer = result.status, result.answer
             raw_answer = result.answer
