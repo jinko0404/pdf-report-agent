@@ -94,6 +94,21 @@ def _rows(conn, plan, report_ids):
                       ))).fetchall()
 
 
+def find_unreported_metric(plan, report_ids):
+    """Use an explicit dash only when every matching amount cell reports it."""
+    lookup = plan.model_copy(update={"target_period": plan.data_periods[0], "baseline_period": None})
+    with connect_database() as conn:
+        amounts = [row for row in _rows(conn, lookup, report_ids)
+                   if row["column_role"] in {"current", "prior_year", "prior_quarter", "other"}]
+    if not amounts or any(row["status"] != "not_provided" for row in amounts):
+        return None
+    row = min(amounts, key=lambda item: (not _current(item), item["page"]))
+    source = _source(row)
+    label = LABELS[row["metric_key"]]
+    answer = f'{row["company"]} {_period_label(row["data_period"])} {label}은 보고서에 미제공(-)입니다. {_cite(source)}'
+    return answer, {"source_id": source["id"], **source}
+
+
 def _current(cell):
     same = cell["report_period"] == cell["data_period"]
     if cell["period_type"] == "annual":
@@ -300,7 +315,36 @@ def _scope_choices(pairs, groups):
     return options, sources
 
 
-def compare_reports(plan: ReportQuestion, report_ids: list[str] | None) -> Comparison:
+def _basis_notes(plan, rows, baseline, target, explain_period_basis):
+    same_row = [row for row in rows if _table_id(row) == _table_id(target)
+                and row["row_label"] == target["row_label"]]
+    if plan.baseline_policy == "first_release":
+        candidates = [row for row in same_row if row["data_period"] == baseline["data_period"]
+                      and row["column_role"] in {"prior_year", "prior_quarter", "other"}
+                      and _usable(row) and _identity(row) == _identity(baseline)]
+        values = {row["normalized_value"] for row in candidates}
+        if len(values) == 1 and baseline["normalized_value"] not in values:
+            followup = candidates[0]
+            source = _source(followup)
+            delta = abs(baseline["normalized_value"] - followup["normalized_value"])
+            return (f'후속 보고서의 같은 기간 비교값은 {_display(followup)}이며, '
+                    f'최초 발표값과 {delta:,f}{baseline["unit"]} 차이입니다. {_cite(source)}', source)
+    if explain_period_basis and plan.comparison_period in {"qoq", "custom"}:
+        base, end = baseline["data_period"], target["data_period"]
+        if baseline["period_type"] == target["period_type"] == "quarter" and (
+            4 * (int(end[:4]) - int(base[:4])) + int(end[-1]) - int(base[-1]) == 1
+        ):
+            rates = [row for row in same_row if row["column_role"] == "yoy_rate"
+                     and row["data_period"] == target["data_period"] and _usable(row)]
+            if len(rates) == 1:
+                source = _source(rates[0])
+                return (f'원문 공시율 {rates[0]["display_value"]}는 전년 동기 대비입니다. {_cite(source)}', source)
+    return None
+
+
+def compare_reports(
+    plan: ReportQuestion, report_ids: list[str] | None, *, explain_period_basis: bool = False,
+) -> Comparison:
     """Run deterministic read-only selection and, when unambiguous, calculation."""
     plan = plan.model_copy()
     status, message = plan.resolve()
@@ -355,6 +399,9 @@ def compare_reports(plan: ReportQuestion, report_ids: list[str] | None) -> Compa
             answer.append(_describe(calc, evidence))
             calculations.append(calc)
             sources.extend(evidence)
+            if note := _basis_notes(plan, candidates, a, b, explain_period_basis):
+                answer.append(note[0])
+                sources.append(note[1])
         successes = sum(item.get("deferred_reason") is None for item in calculations)
         if successes:
             status = "answered" if successes == len(keys) else "partial"
