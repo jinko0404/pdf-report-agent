@@ -177,3 +177,23 @@ $env:RUN_GPT_LUNA_INTEGRATION = '1'
 $env:RUN_METRIC_CELLS_INSPECTION = '1'
 python -X utf8 -u -B -m pytest -s -q --tb=short -p no:cacheprovider tests/test_official_acceptance.py tests/test_natural_language_acceptance.py
 ~~~
+
+## 실데이터 경계 테스트 첫 실행
+
+- 실행 ID `mvp-rd-20261229-01` · 2026-12-29 KST. 로컬 `dev` `6ade8c5`에서 v1.1 고정 질문을 실제 PostgreSQL·GPT Luna(`gpt-6-luna`)와 공개 세션 API로 실행했다. RPT-006과 RPT-010은 수동 보정 없이 등록·확정했고 문항마다 새 세션을 사용했다.
+- **RD 2/2 PASS.** BR 4/4, NL 5/5, AT 10/10의 각 그룹 최신 판정과 합쳐 **21/21 PASS, 미검증 0건**이다.
+
+| ID | 고정 질문과 선택 문서 | 결과 및 원문 근거 | 요청 ID |
+| --- | --- | --- | --- |
+| RD-01 | CJ 연결 2024년 4분기 당기순손익이 두 보고서에서 같아? · RPT-006, RPT-010 | PASS. RPT-006의 24.4Q 당기 열 −129억과 RPT-010의 24.4Q 비교 열 −160억을 각각 인용하고 31억 차이를 표시했다. `reconcile`로 분류했고 계산 도구는 호출하지 않았다. 두 원문 모두 PDF 13쪽 `IX. 당기순손익` 행이다. | `addb34df5a9a486fad59b63a35897ed7` |
+| RD-02 | 이 보고서 기준 CJ 연결 2025년 4분기 당기순손익을 전년 동기와 비교해줘 · RPT-010 | PASS. RPT-010 PDF 13쪽의 24.4Q −160억과 25.4Q −6,554억을 선택했다. 증감 −6,394억과 손실 확대를 표시했다. 원문은 ‘적자유지’로 공시했다. 증감률은 `negative_baseline` 사유로 생략했고 연산 기록에는 증감액만 남았다. | `7b9e0de4e0e14c7d98e54237d832b69a` |
+
+두 응답은 HTTP 200이었다. 응답의 근거 셀 ID와 PostgreSQL의 활성 색인 셀을 대조했다. 응답에 인용된 PDF 링크에서 받은 바이트는 실제 업로드 해시와 일치했고, PDF 13쪽의 당기순손익 행을 확인했다.
+
+시험 보고서 2편과 청크 252개를 롤백했다. 별도 PostgreSQL 연결에서 보고서·버전·작업·재무 셀·청크·기간 태그가 남지 않았고 임시 저장소도 제거됐음을 확인했다. RD 라이브 pytest는 두 문항을 실행하는 테스트 1건이 통과했다(12.94초). 기본 pytest는 22건 통과, 20건 건너뜀이었다.
+
+~~~powershell
+$env:RUN_GPT_LUNA_INTEGRATION = '1'
+$env:RUN_METRIC_CELLS_INSPECTION = '1'
+python -X utf8 -u -B -m pytest -s -q --tb=short -p no:cacheprovider tests/test_official_acceptance.py::test_frozen_rd_live
+~~~
