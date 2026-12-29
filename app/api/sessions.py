@@ -8,6 +8,7 @@ from openai import APITimeoutError
 from pydantic import BaseModel, Field
 
 from app.agent.model import AgentConfigurationError
+from app.agent.question import SelectedReport
 from app.agent.runtime import run_report_agent
 from app.agent.sessions import PendingComparison, create_session, get_session
 from app.agent.summary import SummaryFailed
@@ -41,17 +42,22 @@ def _error(status: int, request_id: str, code: str, stage: str, message: str) ->
     })
 
 
-def _active_versions(report_ids: list[str]) -> dict[str, int]:
+def _active_reports(report_ids: list[str]) -> dict[str, tuple[int, SelectedReport]]:
     if not report_ids:
         return {}
     with connect_database() as conn:
         rows = conn.execute("""
-            SELECT report_id, active_revision
+            SELECT report_id, active_revision, issuer, report_period
             FROM report_agent.reports
             WHERE report_id = ANY(%s::text[])
               AND state <> 'deleting' AND active_revision IS NOT NULL
             """, (report_ids,)).fetchall()
-    return {report_id: revision for report_id, revision in rows}
+    return {report_id: (revision, SelectedReport(issuer, period))
+            for report_id, revision, issuer, period in rows}
+
+
+def _active_versions(report_ids: list[str]) -> dict[str, int]:
+    return {report_id: revision for report_id, (revision, _) in _active_reports(report_ids).items()}
 
 
 def _current_sources(sources: list[dict]) -> bool:
@@ -149,9 +155,12 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
         session.pending_comparison = None
 
         selected_versions: dict[str, int] = {}
+        selected_reports: list[SelectedReport] = []
         if session.scope_mode == "selected":
             try:
-                selected_versions = _active_versions(session.report_ids or [])
+                active = _active_reports(session.report_ids or [])
+                selected_versions = {report_id: revision for report_id, (revision, _) in active.items()}
+                selected_reports = [report for _, report in active.values()]
             except psycopg.Error:
                 return _error(503, request_id, "STORAGE_UNAVAILABLE", "scope_lookup", "문서 범위를 확인할 수 없습니다.")
             if not session.report_ids or set(selected_versions) != set(session.report_ids):
@@ -161,7 +170,7 @@ def send_message(session_id: str, body: MessageRequest) -> dict | JSONResponse:
             scope_changed = previous_scope != (session.scope_mode, session.report_ids)
             reply = run_report_agent(
                 body.question, session.history, comparison_report_ids, session.previous_sources,
-                scope_changed=scope_changed, comparison_plan=comparison_plan,
+                scope_changed=scope_changed, comparison_plan=comparison_plan, selected_reports=selected_reports,
             )
         except (RevisionConflict, ReportNotFound):
             return _error(409, request_id, "REVISION_CONFLICT", "source_validation", "보고서 버전이 바뀌었습니다. 최신 보고서로 다시 질문해 주세요.")
