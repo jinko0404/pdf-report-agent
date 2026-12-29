@@ -322,3 +322,132 @@ def test_frozen_at_live(metric_workspace, monkeypatch):
                 for sid in created:
                     session_store._sessions.pop(sid, None)
     assert not failures, failures
+
+def test_frozen_rd_live(metric_workspace, monkeypatch):
+    if os.environ.get("RUN_GPT_LUNA_INTEGRATION") != "1":
+        pytest.skip("Set RUN_GPT_LUNA_INTEGRATION=1 for live GPT Luna.")
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    http, db, ids = metric_workspace
+
+    @contextmanager
+    def savepoint():
+        with db.transaction():
+            yield db
+
+    for module in (comparison, search, sessions):
+        monkeypatch.setattr(module, "connect_database", savepoint)
+    indexed = {}
+    for alias in ("006", "010"):
+        monkeypatch.setitem(SAMPLES, alias, PERIODS[alias])
+        indexed[alias] = register(http, db, ids, alias)
+    reports = {alias: rows[0]["report_id"] for alias, rows in indexed.items()}
+    aliases = {rid: alias for alias, rid in reports.items()}
+    hashes = dict(db.execute(
+        "SELECT report_id, sha256 FROM report_agent.reports WHERE report_id=ANY(%s)", (ids,)
+    ).fetchall())
+
+    expected_cells = {
+        ("006", "2024-Q4", "current"): Decimal("-129"),
+        ("010", "2024-Q4", "prior_year"): Decimal("-160"),
+        ("010", "2025-Q4", "current"): Decimal("-6554"),
+    }
+    indexed_cells = {
+        (alias, row["data_period"], row["column_role"]): row
+        for alias, rows in indexed.items() for row in rows
+        if row["page"] == 13 and row["company"] == "CJ" and row["scope"] == "consolidated"
+        and row["metric_key"] == "net_income" and row["period_type"] == "quarter" and row["status"] == "valid"
+    }
+    trace("RD_INPUT", [[*key, indexed_cells[key]["normalized_value"] if key in indexed_cells else None]
+                       for key in expected_cells])
+
+    original_agent = sessions.run_report_agent
+    captured = []
+
+    def record_agent(*args, **kwargs):
+        reply = original_agent(*args, **kwargs)
+        captured.append(reply)
+        return reply
+
+    monkeypatch.setattr(sessions, "run_report_agent", record_agent)
+    cases = [
+        ("RD-01", ("006", "010"), "CJ 연결 2024년 4분기 당기순손익이 두 보고서에서 같아?",
+         "reconcile", list(expected_cells)[:2]),
+        ("RD-02", ("010",), "이 보고서 기준 CJ 연결 2025년 4분기 당기순손익을 전년 동기와 비교해줘",
+         "compare", list(expected_cells)[1:]),
+    ]
+    failures = []
+    for case, selection, question, intent, keys in cases:
+        sid = http.post("/api/sessions").json()["session_id"]
+        captured.clear()
+        try:
+            result = http.post(f"/api/sessions/{sid}/messages", json={
+                "question": question, "scope_mode": "selected", "report_ids": [reports[a] for a in selection],
+            })
+        finally:
+            with session_store._sessions_lock:
+                session_store._sessions.pop(sid, None)
+        body = result.json()
+        reply = captured[-1] if captured else None
+        plan = reply.question_plan if reply else None
+        tools = reply.tool_calls if reply else []
+        calculations = body.get("calculations", [])
+        answer = body.get("answer", "")
+        sources = [dict(source, alias=aliases[source["report_id"]]) for source in body.get("sources", [])]
+        verified = {}
+        for source in {s["pdf_url"]: s for s in sources}.values():
+            pdf = http.get(source["pdf_url"])
+            match = pdf.status_code == 200 and sha256(pdf.content).hexdigest() == hashes[source["report_id"]]
+            if match and source["page"] == 13:
+                raw = PdfReader(BytesIO(pdf.content)).pages[12].extract_text()
+                line = next((line for line in raw.splitlines() if "IX. 당기순손익" in line), "")
+                verified[source["alias"]] = line
+        required_refs = {
+            (key[0], indexed_cells[key]["table_id"], indexed_cells[key]["cell_id"])
+            for key in keys if key in indexed_cells
+        }
+        received_refs = {(s["alias"], s["source_refs"].get("table_id"), s["source_refs"].get("cell_id"))
+                         for s in sources if s["page"] == 13}
+        issue = None
+        if result.status_code != 200:
+            issue = ("실행", body.get("error", {}).get("code"))
+        elif any(indexed_cells.get(key, {}).get("normalized_value") != expected_cells[key] for key in keys):
+            issue = ("추출", "13쪽 연결 당기순손익 분기 셀 누락 또는 값 불일치")
+        elif not plan or plan.intent != intent or "compare_reports" not in tools:
+            issue = ("질문 해석", "동일 기간 대조 또는 전년 동기 비교 도구에 도달하지 못함")
+        elif body["status"] != "answered" or not required_refs <= received_refs:
+            issue = ("기준값 선택", "두 기준 셀을 근거로 확정하지 못함")
+        elif case == "RD-01":
+            if calculations or "calculate_metrics" in tools:
+                issue = ("계산", "동일 기간 대조에서 비교 계산을 실행함")
+            elif not all(value in answer.replace("−", "-").replace(" ", "") for value in ("-129", "-160", "31억원")):
+                issue = ("표시", "두 출처의 값 또는 차이 안내 누락")
+        elif len(calculations) != 1 or calculations[0].get("deferred_reason"):
+            issue = ("계산", "증감액을 확정하지 못함")
+        else:
+            calc = calculations[0]
+            if (calc["baseline"]["value"], calc["comparison"]["value"], calc["baseline_policy"]) != (
+                "-160", "-6554", "report",
+            ):
+                issue = ("기준값 선택", "다른 보고서 또는 비교 열을 기준으로 사용함")
+            elif (calc["computed"]["delta"] != "-6394" or calc["transition"] != "loss_widened"
+                  or calc["computed"]["rate"] is not None or calc["omission_reason"] != "negative_baseline"
+                  or [f["operation"] for f in calc["formulae"]] != ["delta"]):
+                issue = ("계산", "손실 확대·증감액·증감률 생략 규칙 불일치")
+            elif "손실 확대" not in answer or "증감률을 생략" not in answer:
+                issue = ("표시", "손실 확대 또는 증감률 생략 표시 누락")
+        pdf_values = {"006": ("-129",), "010": ("-160", "-6,554")}
+        if not issue and any(
+            not all(value in verified.get(alias, "").replace("−", "-") for value in pdf_values[alias])
+            for alias in selection
+        ):
+            issue = ("표시", "원문 링크 또는 13쪽 당기순손익 행 대조 실패")
+        if issue:
+            failures.append((case, issue))
+        trace("RD_RECORD", dict(case=case, selection=selection, question=question, request_id=body.get("request_id"),
+                                http=result.status_code, status=body.get("status"), answer=answer, issue=issue,
+                                plan=plan.model_dump() if plan else None, calls=reply.model_calls if reply else None,
+                                tools=tools, calculations=calculations, sources=sources, pdf_rows=verified))
+    assert not failures, failures
