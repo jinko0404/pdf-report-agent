@@ -1,5 +1,6 @@
 """Validated intent and deterministic routing for report conversations."""
 import re
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,6 +12,12 @@ Metric = Literal[
     "revenue", "operating_profit", "net_income", "net_income_parent",
     "net_income_noncontrolling", "operating_margin", "online_sales_ratio", "store_count",
 ]
+
+
+@dataclass(frozen=True)
+class SelectedReport:
+    issuer: str | None
+    period: str | None
 
 
 class ReportQuestion(BaseModel):
@@ -36,6 +43,76 @@ class ReportQuestion(BaseModel):
         default_factory=list, max_length=10,
         description="get_source 요청에서 사용자가 가리킨 직전 답변의 인용 번호",
     )
+
+    def apply_selected_comparison(
+        self, question: str, selected_reports: list[SelectedReport],
+    ) -> str | None:
+        """Fill comparison conditions from the active selection when the question leaves them open."""
+        if self.intent == "clarify" and selected_reports and (
+            re.search(r"차이|비교|얼마나\s*(?:늘|줄|달라|변)", question)
+            and not re.search(r"이유|원인|요인|왜|배경|공시|출처|근거|요약", question)
+            and (self.metric_keys or re.search(r"실적\s*(?:차이|비교)", question))
+        ):
+            self.intent = "compare"
+        if self.intent != "compare":
+            return None
+        if not self.metric_keys and re.search(r"실적\s*(?:차이|비교)", question):
+            self.metric_keys = ["revenue", "operating_profit"]
+        if not selected_reports:
+            return None
+
+        issuers = {report.issuer for report in selected_reports}
+        shared_issuer = next(iter(issuers)) if len(issuers) == 1 else None
+        if not self.company and shared_issuer and len(selected_reports) == 2:
+            self.company = shared_issuer
+        if not self.company and len(selected_reports) == 2:
+            return "어느 회사의 실적을 비교할까요?"
+
+        explicit_periods = set(self.data_periods)
+        explicit_periods.update(p for p in (self.target_period, self.baseline_period) if p)
+        if len(explicit_periods) > 2:
+            return "선택한 기간 중 어느 두 기간을 비교할까요?"
+        selected_periods = {
+            report.period for report in selected_reports
+            if report.period and re.fullmatch(r"[1-9]\d{3}-Q[1-4]", report.period)
+        }
+        if self.comparison_period in {"yoy", "qoq"}:
+            if len(explicit_periods) == 2:
+                if not self.target_period:
+                    self.target_period = max(explicit_periods - {self.baseline_period})
+                if not self.baseline_period:
+                    self.baseline_period = min(explicit_periods - {self.target_period})
+            if not self.target_period and not self.baseline_period and len(explicit_periods) == 1:
+                self.target_period = next(iter(explicit_periods))
+            if (not self.target_period and not explicit_periods and self.period_type not in {"annual", "ytd"}
+                    and len(selected_reports) == len(selected_periods) == 2):
+                self.target_period = max(selected_periods)
+            return None
+        if len(explicit_periods) == 2:
+            self.data_periods = sorted(explicit_periods)
+            return None
+        if (len(selected_reports) != 2 or len(selected_periods) != 2
+                or not explicit_periods <= selected_periods or self.period_type in {"annual", "ytd"}):
+            return "어느 두 기간을 비교할까요? 비교할 기간을 알려 주시거나 서로 다른 분기 보고서 두 편을 선택해 주세요."
+
+        earlier, later = sorted(selected_periods)
+        if not self.target_period:
+            self.target_period = earlier if self.baseline_period == later else later
+        if not self.baseline_period:
+            self.baseline_period = later if self.target_period == earlier else earlier
+        # The company-wide comparison of two selected quarterly reports starts at consolidated figures.
+        if self.scope is None and not self.segment and shared_issuer and (
+            self.company == shared_issuer and set(self.metric_keys) <= {"revenue", "operating_profit"}
+        ):
+            self.scope = "consolidated"
+        self.comparison_period = "custom"
+        if self.baseline_period == earlier and self.target_period == later:
+            gap = 4 * (int(later[:4]) - int(earlier[:4])) + int(later[-1]) - int(earlier[-1])
+            if gap == 1:
+                self.comparison_period = "qoq"
+            elif gap == 4:
+                self.comparison_period = "yoy"
+        return None
 
     def resolve(self) -> tuple[str | None, str | None]:
         """Return a server-owned stop message when inputs are missing or inconsistent."""
