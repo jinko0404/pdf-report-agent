@@ -2,7 +2,7 @@
 import re
 from decimal import Decimal
 
-from app.documents.table_recovery import recover_rows
+from app.documents.table_recovery import AFFILIATES, recover_rows
 
 DASHES = {"-", "–", "—", "−"}
 AMOUNTS = {"revenue", "operating_profit", "net_income", "net_income_parent", "net_income_noncontrolling"}
@@ -113,6 +113,9 @@ def _annotate(metadata, page, table, default_scope):
                   if any(w in compact(line) for w in ("실적", "재무제표", "손익계산서", "재무상태표", "그룹개요"))), "")
     affiliate = re.search(r"(CJ올리브영|CJ푸드빌)\d{4}년", compact(title))
     header = table["rows"][0]
+    if header[:2] == ["회사명", "구분"] and not title:
+        title = next((line.strip() for line in page["text"].splitlines()
+                      if "주요상장사실적요약" in compact(line)), "")
     listed = header[:2] == ["회사명", "구분"]
     cumulative = "누계" in compact(header[0]) or "누적" in compact(header[0])
     scopes = set(re.findall(r"(연결|별도)(?:재무제표|손익계산서|재무상태표|실적)", text))
@@ -129,8 +132,7 @@ def _annotate(metadata, page, table, default_scope):
         if listed:
             if values[0]:
                 name = compact(values[0]).rstrip("*")
-                company = {"제일제당": "CJ제일제당", "대한통운": "CJ대한통운", "ENM": "CJ ENM",
-                           "CGV": "CJ CGV", "프레시웨이": "CJ프레시웨이"}.get(name)
+                company = AFFILIATES.get(name)
             label = values[1]
         else:
             label = values[0]
