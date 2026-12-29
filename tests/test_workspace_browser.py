@@ -20,11 +20,13 @@ DATA = Path(__file__).resolve().parents[1] / "data"
 
 
 @pytest.fixture
-def browser_server(monkeypatch, tmp_path):
+def browser_server(monkeypatch, tmp_path, request):
     if os.environ.get("RUN_REPORT_BROWSER_TEST") != "1":
         pytest.skip("Set RUN_REPORT_BROWSER_TEST=1 for live PostgreSQL, GPT Luna and browser testing.")
     from playwright.sync_api import sync_playwright
 
+    if request.node.name.startswith("test_browser_net_income_scope_choice"):
+        monkeypatch.setenv("DATABASE_URL", request.getfixturevalue("report_test_database_url"))
     storage = tmp_path / "storage"
     monkeypatch.setenv("REPORT_STORAGE_ROOT", str(storage))
     lock = threading.RLock()
@@ -165,10 +167,8 @@ def test_report_workspace_browser(browser_server):
     print("Reports survive reload; mobile width 390px has no page overflow or JS errors")
 
 
-
-def test_browser_net_income_scope_choice(browser_server):
-    from playwright.sync_api import expect
-
+@pytest.fixture
+def acceptance_browser(browser_server):
     browser, url, ids, _ = browser_server
     page = browser.new_page(viewport={"width": 1280, "height": 960})
     page.set_default_timeout(15000)
@@ -178,60 +178,126 @@ def test_browser_net_income_scope_choice(browser_server):
     original = DATA / "CJ_2024_Q4_경영실적.pdf"
     page.locator("#pdf-file").set_input_files({
         "name": original.name, "mimeType": "application/pdf",
-        "buffer": original.read_bytes() + b"\\n% " + uuid4().hex.encode() + b"\\n",
+        "buffer": original.read_bytes() + b"\n% " + uuid4().hex.encode() + b"\n",
     })
     with page.expect_response(lambda r: r.url.endswith("/api/reports") and r.request.method == "POST") as uploaded:
         page.get_by_role("button", name="업로드", exact=True).click()
     assert uploaded.value.status == 202
-    ids.append(uploaded.value.json()["report_id"])
+    rid = uploaded.value.json()["report_id"]
+    ids.append(rid)
+    from playwright.sync_api import expect
+
     expect(page.locator("#review-meta")).to_contain_text("PDF", timeout=30000)
     page.get_by_role("button", name="확정 및 색인").click()
     expect(page.locator("#upload-status")).to_contain_text("색인 완료", timeout=45000)
-    expect(page.locator("#reports input[type=checkbox]:checked")).to_have_count(1)
-    expect(page.locator("#reports input[type=checkbox]:checked")).to_have_accessible_name("2024년 4분기 경영실적")
-
-    answers = page.locator("#chat-log .message:not(.user)")
-    question = "CJ 2024년 4분기 당기순이익이 적자로 바뀌었다는데, 전년이랑 비교하면 어때?"
-    for index, basis, expected_values in (
-        (1, "연결 기준", ("1,213", "-129", "-1,342")),
-        (3, "별도 기준", ("89", "137", "+48")),
-    ):
-        page.locator("#question").fill(question)
-        page.get_by_role("button", name="질문 보내기").click()
-        expect(answers).to_have_count(index, timeout=60000)
-        prompt = answers.nth(index - 1)
-        expect(prompt).to_contain_text("연결 기준과 별도 기준 중 어느 쪽")
-        expect(prompt.locator(".scope-choice")).to_have_count(2)
-        expect(prompt.locator(".scope-choice").first).to_contain_text("1,213")
-        expect(prompt.locator(".scope-choice").last).to_contain_text("137")
-        expect(prompt.locator(":scope > .source-card")).to_have_count(0)
-        expect(prompt.get_by_role("link", name="원문 PDF 열기")).to_have_count(0)
-        candidate = prompt.locator(".scope-choice").filter(has=page.get_by_role("button", name=basis, exact=True))
-        candidate.get_by_text("후보 원문", exact=True).click()
-        candidate.locator(".source-card summary").first.click()
-        expect(candidate.get_by_role("link", name="원문 PDF 열기").first).to_be_visible()
-        with page.expect_response(lambda r: r.url.endswith("/messages") and r.request.method == "POST") as selection:
-            prompt.get_by_role("button", name=basis, exact=True).click()
-        payload = selection.value.request.post_data_json
-        assert payload["comparison_choice"]["scope"] == ("consolidated" if index == 1 else "separate")
-        result = selection.value.json()
-        assert result["status"] == "answered", result
-        expect(answers).to_have_count(index + 1)
-        final = answers.nth(index)
-        for text in (basis, "2023년 4분기", "2024년 4분기", *expected_values):
-            expect(final).to_contain_text(text)
-        expect(final.locator(":scope > .source-card")).to_have_count(2)
-        page_number = 13 if index == 1 else 15
-        assert {source["page"] for source in result["sources"]} == {page_number}
-        if index == 1:
-            expect(final).to_contain_text("흑자에서 적자로 전환되어 증감률을 생략했습니다.")
-            assert result["calculations"][0]["omission_reason"] == "negative_comparison"
-            assert result["calculations"][0]["computed"]["rate"] is None
-        else:
-            expect(final).to_contain_text("53.93%")
-        final.get_by_role("button", name="출처 1 보기", exact=True).click()
-        href = final.get_by_role("link", name="원문 PDF 열기").get_attribute("href")
-        assert href.endswith(f"?revision=1#page={page_number}")
-        assert page.request.get(url + href.split("#")[0]).ok
-        print(basis, result["answer"], f"원문 {page_number}쪽·버전 1")
+    selected = page.locator("#reports input[type=checkbox]:checked")
+    expect(selected).to_have_count(1)
+    expect(selected).to_have_accessible_name("2024년 4분기 경영실적")
+    selected.uncheck()
+    expect(page.locator("#scope-status")).to_have_text("확정 문서 전체")
+    assert page.request.get(url + "/api/reports").json()["items"][0]["report_id"] == rid
+    assert len(page.request.get(url + "/api/reports").json()["items"]) == 1
+    yield page, url, rid
     assert not errors
+    page.close()
+
+
+BR_QUESTION = "CJ 2024년 4분기 당기순이익이 적자로 바뀌었다는데, 전년이랑 비교하면 어때?"
+
+
+def _ask_scope_question(page):
+    from playwright.sync_api import expect
+
+    page.locator("#question").fill(BR_QUESTION)
+    with page.expect_response(lambda r: r.url.endswith("/messages"), timeout=60000) as request:
+        page.get_by_role("button", name="질문 보내기").click()
+    result = request.value.json()
+    assert request.value.status == 200 and result["status"] == "needs_clarification", result
+    prompt = page.locator("#chat-log .message:not(.user)").last
+    expect(prompt).to_contain_text("연결 기준과 별도 기준 중 어느 쪽", timeout=60000)
+    expect(prompt.locator(".scope-choice")).to_have_count(2)
+    return prompt, result
+
+
+@pytest.mark.parametrize("case", ["BR-01", "BR-02", "BR-03", "BR-04"])
+def test_browser_net_income_scope_choice(acceptance_browser, case):
+    from playwright.sync_api import expect
+
+    page, url, rid = acceptance_browser
+    prompt, result = _ask_scope_question(page)
+    print(case, "initial request", result["request_id"])
+    if case == "BR-01":
+        for scope, label, values, reference in (
+            ("consolidated", "연결 기준", ("1,213", "-129"), 13),
+            ("separate", "별도 기준", ("89", "137"), 15),
+        ):
+            button = prompt.get_by_role("button", name=label, exact=True)
+            expect(button).to_be_visible()
+            group = prompt.locator(".scope-choice").filter(has=page.get_by_role("button", name=label, exact=True))
+            for value in values:
+                expect(group).to_contain_text(value)
+            ids = next(option["source_ids"] for option in result["scope_choices"] if option["scope"] == scope)
+            refs = [next(s for s in result["sources"] if s["id"] == key) for key in ids]
+            assert all(ref["page"] == reference for ref in refs)
+            assert "23.4Q" in refs[0]["excerpt"] and "24.4Q" in refs[1]["excerpt"]
+        assert "-1,342" not in prompt.inner_text() and "+48" not in prompt.inner_text()
+        expect(prompt.locator(":scope > .source-card")).to_have_count(0)
+        page.set_viewport_size({"width": 390, "height": 844})
+        # Trial clicks validate browser actionability without consuming the choice.
+        for label in ("연결 기준", "별도 기준"):
+            prompt.get_by_role("button", name=label, exact=True).click(trial=True)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        return
+
+    if case == "BR-04":
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.get_by_role("button", name="2024년 4분기 경영실적 삭제", exact=True).click()
+        expect(page.locator("#library-status")).to_contain_text("삭제했습니다")
+        assert page.request.get(f"{url}/api/reports/{rid}/pdf").status == 404
+        with page.expect_response(lambda r: r.url.endswith("/messages"), timeout=60000) as refused:
+            prompt.get_by_role("button", name="연결 기준", exact=True).click()
+        body = refused.value.json()
+        assert refused.value.status == 409, body
+        assert body["error"]["code"] in {"REVISION_CONFLICT", "COMPARISON_CHOICE_EXPIRED"}
+        assert "answer" not in body and "calculations" not in body
+        expect(page.locator("#chat-status")).to_contain_text(body["error"]["message"])
+        page.locator("#question").fill("등록된 보고서가 있어?")
+        with page.expect_response(lambda r: r.url.endswith("/messages"), timeout=60000) as next_request:
+            page.get_by_role("button", name="질문 보내기").click()
+        assert next_request.value.status == 200
+        print(case, "rejected request", body["request_id"], body["error"]["code"])
+        return
+
+    consolidated = case == "BR-02"
+    basis, scope = ("연결 기준", "consolidated") if consolidated else ("별도 기준", "separate")
+    expected = ("1,213", "-129", "-1,342") if consolidated else ("89", "137", "+48")
+    source_page = 13 if consolidated else 15
+    with page.expect_response(lambda r: r.url.endswith("/messages"), timeout=60000) as chosen:
+        prompt.get_by_role("button", name=basis, exact=True).click()
+    assert chosen.value.request.post_data_json["comparison_choice"]["scope"] == scope
+    response = chosen.value.json()
+    assert chosen.value.status == 200 and response["status"] == "answered", response
+    final = page.locator("#chat-log .message:not(.user)").nth(1)
+    for text in (basis, "2023년 4분기", "2024년 4분기", *expected):
+        expect(final).to_contain_text(text)
+    assert response["answer"].startswith(basis)
+    calc = response["calculations"][0]
+    if consolidated:
+        expect(final).to_contain_text("흑자에서 적자로 전환되어 증감률을 생략했습니다.")
+        assert calc["computed"]["rate"] is None and "%" not in response["answer"]
+        assert not any(row["operation"] == "rate" for row in calc["formulae"])
+    else:
+        expect(final).to_contain_text("53.93%")
+    assert len({calc[k]["source_id"] for k in ("baseline", "comparison")}) == 2
+    row = "IX. 당기순손익" if consolidated else "VII. 당기순이익"
+    for index, period in enumerate(("23.4Q", "24.4Q"), 1):
+        value = expected[index - 1]
+        final.get_by_role("button", name=f"출처 {index} 보기", exact=True).click()
+        card = final.locator(f":scope > .source-card").nth(index - 1)
+        for item in (row, period, value):
+            expect(card).to_contain_text(item)
+        href = card.get_by_role("link", name="원문 PDF 열기").get_attribute("href")
+        assert href.endswith(f"?revision=1#page={source_page}")
+        pdf = page.request.get(url + href.split("#")[0])
+        assert pdf.ok and pdf.headers["content-type"] == "application/pdf"
+    print(case, "completed request", response["request_id"], response["answer"])
