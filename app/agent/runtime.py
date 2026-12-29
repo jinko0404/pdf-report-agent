@@ -7,7 +7,7 @@ from datetime import date
 from app.agent.model import create_chat_model
 
 from app.agent.comparison import compare_reports
-from app.agent.question import ReportQuestion
+from app.agent.question import ReportQuestion, SelectedReport
 from app.agent.search_tool import make_search_contents_tool
 from app.agent.source import get_source
 from app.agent.summary import summarize_report, summary_target
@@ -42,7 +42,9 @@ issuer는 사용자가 발행사를 조건으로 명시했을 때만 설정한�
 실적 주체를 지정한 질문에서 CJ올리브영은 company이며 issuer는 비워 둔다.
 공시 증감률을 검색할 때 data_periods는 그 증감률이 발표된 당기 수치 열의 기간으로 설정한다.
 작년은 문맥에서 기준 연도가 정해졌으면 이를, 아니면 서버 기준일의 전년을 사용한다.
-compare에는 company, metric_keys, target_period, comparison_period를 명시한다.
+비교 요청은 회사·지표·기간이 생략돼도 compare로 분류한다. 현재 질문이 이전 질문이나 선택 문서보다 우선한다.
+현재 질문과 이어지는 대화에서 확인된 회사, 지표, 기간, 기준만 채우고 생략된 조건은 서버가 처리하도록 비워 둔다.
+두 기간의 수치 비교는 compare로, 수치가 달라진 이유나 관련 본문을 찾는 요청은 search_contents로 분류한다.
 예를 들어 '2025년 3분기 CJ 영업이익이 직전 분기보다 얼마나 늘었어?'는
 company=CJ, metric_keys=["operating_profit"], target_period=2025-Q3, comparison_period=qoq다.
 '2025년 3분기와 4분기 올리브영 온라인 비중 차이'는 compare, company=CJ올리브영,
@@ -98,6 +100,7 @@ def run_report_agent(
     *,
     scope_changed: bool = False,
     comparison_plan: ReportQuestion | None = None,
+    selected_reports: list[SelectedReport] | None = None,
 ) -> AgentReply:
     from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
@@ -132,7 +135,11 @@ def run_report_agent(
             if len(route.tool_calls) != 1 or route.tool_calls[0]["name"] != "ReportQuestion":
                 raise ValueError("Expected one structured question")
             plan = ReportQuestion.model_validate(route.tool_calls[0]["args"])
-        stop_status, stop_answer = plan.resolve()
+            stop_answer = plan.apply_selected_comparison(question, selected_reports or [])
+        if stop_answer:
+            stop_status = "needs_clarification"
+        else:
+            stop_status, stop_answer = plan.resolve()
     except ValueError:
         stop_status = "needs_clarification"
         stop_answer = "질문의 조건을 확인하지 못했습니다. 회사, 지표, 실적 기간을 알려 주세요."
