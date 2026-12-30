@@ -182,7 +182,7 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
     assert body["status"] == "answered", (reply, body)
     assert "6,657" in body["answer"], body
     assert any(source["page"] in {5, 13} for source in body["sources"]), body
-    assert reply and "search_contents" in reply.tool_calls, reply
+    assert reply and reply.tool_calls == ["lookup_metric"], reply
     assert reply.question_plan and reply.question_plan.metric_keys == ["operating_profit"]
     assert "2025-Q3" in reply.question_plan.data_periods
 
@@ -205,7 +205,7 @@ def test_ag01_to_ag08_against_postgres_and_gpt_luna(live_agent_workspace, monkey
     assert store_body["status"] == "answered", (store_reply, store_body)
     assert "1,394" in store_body["answer"], store_body
     assert any(source["page"] == 7 for source in store_body["sources"]), store_body
-    assert store_reply and "search_contents" in store_reply.tool_calls, store_reply
+    assert store_reply and store_reply.tool_calls == ["lookup_metric"], store_reply
 
     no_evidence_session = http.post("/api/sessions").json()["session_id"]
     no_evidence, no_evidence_body, _ = ask(
