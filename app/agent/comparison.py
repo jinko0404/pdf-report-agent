@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from psycopg.rows import dict_row
 
-from app.agent.question import ReportQuestion
+from app.agent.question import ReportQuestion, SelectedReport
 from app.storage.database import connect_database
 
 LABELS = {
@@ -19,10 +19,11 @@ TRANSITIONS = {
 }
 SCOPE_LABELS = {"consolidated": "연결 기준", "separate": "별도 기준"}
 RATE_ROLES = {"yoy": "yoy_rate", "qoq": "qoq_rate"}
+AMOUNT_ROLES = {"current", "prior_year", "prior_quarter", "other"}
 
 
 @dataclass
-class Comparison:
+class MetricResult:
     status: str
     answer: str
     sources: list[dict] = field(default_factory=list)
@@ -81,7 +82,7 @@ def _rows(conn, plan, report_ids):
               AND (%(ids)s::text[] IS NULL OR c.report_id=ANY(%(ids)s::text[]))
               AND (%(reports)s::text[] IS NULL OR c.report_period=ANY(%(reports)s::text[]))
               AND (%(issuer)s::text IS NULL OR r.issuer=%(issuer)s)
-              AND c.company=%(company)s AND c.segment IS NOT DISTINCT FROM %(segment)s
+              AND c.company=COALESCE(%(company)s, r.issuer) AND c.segment IS NOT DISTINCT FROM %(segment)s
               AND (%(scope)s::text IS NULL OR c.scope=%(scope)s)
               AND c.metric_key=ANY(%(metrics)s::text[])
               AND c.data_period=ANY(%(periods)s::text[])
@@ -94,19 +95,64 @@ def _rows(conn, plan, report_ids):
                       ))).fetchall()
 
 
-def find_unreported_metric(plan, report_ids):
-    """Use an explicit dash only when every matching amount cell reports it."""
-    lookup = plan.model_copy(update={"target_period": plan.data_periods[0], "baseline_period": None})
+def lookup_metric(
+    plan: ReportQuestion, report_ids: list[str] | None, selected_reports: list[SelectedReport],
+) -> MetricResult:
+    """Answer a scalar lookup only from an active, compatible metric cell."""
+    calls = ["lookup_metric"]
+    periods = set(plan.data_periods)
+    if plan.target_period:
+        periods.add(plan.target_period)
+    if not periods and plan.period_type in {None, "quarter"}:
+        periods.update(plan.report_periods or [r.period for r in selected_reports if r.period])
+    if not plan.metric_keys:
+        return MetricResult("insufficient_evidence", "이 지표를 확인할 수 있는 재무 셀이 없습니다.", tool_calls=[])
+    if len(periods) != 1 or len(plan.metric_keys) != 1:
+        return MetricResult("needs_clarification", "확인할 지표와 실적 기간을 하나씩 알려 주세요.", tool_calls=[])
+
+    period = next(iter(periods))
+    lookup = plan.model_copy(update={"target_period": period, "baseline_period": None})
     with connect_database() as conn:
-        amounts = [row for row in _rows(conn, lookup, report_ids)
-                   if row["column_role"] in {"current", "prior_year", "prior_quarter", "other"}]
-    if not amounts or any(row["status"] != "not_provided" for row in amounts):
-        return None
-    row = min(amounts, key=lambda item: (not _current(item), item["page"]))
+        amounts = [row for row in _rows(conn, lookup, report_ids) if row["column_role"] in AMOUNT_ROLES]
+    if plan.baseline_policy == "first_release":
+        amounts = _first_release([row for row in amounts if _current(row)])
+    rows = [
+        row for row in amounts if _usable(row) or (
+            row["status"] == "not_provided" and row["scope"] in SCOPE_LABELS
+            and row["excluded_entities"] is not None and row["unit"] is not None
+        )
+    ]
+    if not rows:
+        company = f"{plan.company} " if plan.company else ""
+        label = LABELS[plan.metric_keys[0]]
+        return MetricResult(
+            "insufficient_evidence", f"{company}{_period_label(period)} {label}을 확인할 수 있는 재무 셀이 없습니다.",
+            tool_calls=calls,
+        )
+
+    # Identical values on repeated pages and in matching report columns represent one candidate.
+    grouped = {}
+    for row in sorted(rows, key=lambda item: (not _current(item), item["page"])):
+        key = (_identity(row), row["status"], row["normalized_value"])
+        grouped.setdefault(key, row)
+    if len(grouped) > 1:
+        candidates = list(grouped.values())[:8]
+        lines, sources = _describe_candidates(candidates)
+        answer = "확인 가능한 값이 여러 개입니다. 사용할 회사, 집계 기준 또는 기준 보고서를 알려 주세요."
+        options = [f'{row["company"]} · {text}' for row, text in zip(candidates, lines, strict=True)]
+        return MetricResult("needs_clarification", "\n".join([answer, *options]), sources, tool_calls=calls)
+
+    row = next(iter(grouped.values()))
     source = _source(row)
+    exclusions = row["excluded_entities"]
+    basis = SCOPE_LABELS[row["scope"]] + (", " + ", ".join(exclusions) + " 제외" if exclusions else "")
+    segment = f' {row["segment"]}' if row["segment"] else ""
+    period = _period_label(row["data_period"]) + (" 누계" if row["period_type"] == "ytd" else "")
     label = LABELS[row["metric_key"]]
-    answer = f'{row["company"]} {_period_label(row["data_period"])} {label}은 보고서에 미제공(-)입니다. {_cite(source)}'
-    return answer, {"source_id": source["id"], **source}
+    value = ("보고서에 미제공(-)" if row["status"] == "not_provided"
+             else f'{row["normalized_value"]:,f}{row["unit"]}')
+    answer = f'{row["company"]}{segment} {period} {label}은 {value}입니다. ({basis}) {_cite(source)}'
+    return MetricResult("answered", answer, [source], tool_calls=calls)
 
 
 def _current(cell):
@@ -124,7 +170,7 @@ def _first_release(rows):
 
 
 def _pairs(rows, plan):
-    amounts = [r for r in rows if r["column_role"] in {"current", "prior_year", "prior_quarter", "other"}]
+    amounts = [r for r in rows if r["column_role"] in AMOUNT_ROLES]
     targets = [r for r in amounts if r["data_period"] == plan.target_period]
     if plan.intent == "calculate":
         return [(a, b) for a in targets if a["metric_key"] == "revenue"
@@ -344,12 +390,12 @@ def _basis_notes(plan, rows, baseline, target, explain_period_basis):
 
 def compare_reports(
     plan: ReportQuestion, report_ids: list[str] | None, *, explain_period_basis: bool = False,
-) -> Comparison:
+) -> MetricResult:
     """Run deterministic read-only selection and, when unambiguous, calculation."""
     plan = plan.model_copy()
     status, message = plan.resolve()
     if status:
-        return Comparison(status, message, tool_calls=[])
+        return MetricResult(status, message, tool_calls=[])
     with connect_database() as conn:
         rows = _rows(conn, plan, report_ids)
         if plan.intent == "reconcile":
@@ -366,7 +412,7 @@ def compare_reports(
             if plan.intent == "compare" and plan.scope is None and len(keys) == 1:
                 options, evidence = _scope_choices(admitted, groups)
                 if options:
-                    return Comparison(
+                    return MetricResult(
                         "needs_clarification", "연결 기준과 별도 기준 중 어느 쪽으로 비교할까요?",
                         sources=evidence, scope_choices=options,
                     )
@@ -407,11 +453,11 @@ def compare_reports(
             status = "answered" if successes == len(keys) else "partial"
         else:
             status = "needs_clarification" if needs_choice else "insufficient_evidence"
-        return Comparison(status, "\n".join(answer), sources, calculations, calls)
+        return MetricResult(status, "\n".join(answer), sources, calculations, calls)
 
 
 def _reconcile(rows):
-    candidates = [r for r in rows if _usable(r) and r["column_role"] in {"current", "prior_year", "prior_quarter", "other"}]
+    candidates = [r for r in rows if _usable(r) and r["column_role"] in AMOUNT_ROLES]
     groups = {}
     for row in candidates:
         groups.setdefault((row["metric_key"], _identity(row)), []).append(row)
@@ -425,4 +471,4 @@ def _reconcile(rows):
         lines.append(f'{LABELS[metric]}의 출처별 최대 차이는 {max(values)-min(values):,f}{identity[4]}입니다.')
     if not found:
         lines.insert(0, "같은 집계 기준의 수치를 두 편 이상에서 확인하지 못했습니다.")
-    return Comparison("answered" if found else "insufficient_evidence", "\n".join(lines), sources)
+    return MetricResult("answered" if found else "insufficient_evidence", "\n".join(lines), sources)
