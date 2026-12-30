@@ -10,6 +10,15 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi",
     "uvicorn",
+    "psycopg[binary]>=3.2,<4",
+    "python-dotenv>=1,<2",
+    "pypdf>=6,<7",
+    "pdfplumber>=0.11,<0.12",
+    "python-multipart>=0.0.22,<1",
+    "pgvector>=0.4,<1",
+    "sentence-transformers>=5,<7",
+    "langchain>=1,<2",
+    "langchain-openai>=1.8.11,<2",
 ]
 
 [project.optional-dependencies]
@@ -19,4 +28,4 @@ test = ["httpx", "pytest"]
 include = ["app", "app.*"]
 
 [tool.setuptools.package-data]
-app = ["static/*.html"]
+app = ["static/*.html", "storage/migrations/*.sql"]
