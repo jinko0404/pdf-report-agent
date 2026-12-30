@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.agent.model import create_chat_model
 
-from app.agent.comparison import compare_reports, find_unreported_metric
+from app.agent.comparison import compare_reports, lookup_metric
 from app.agent.question import ReportQuestion, SelectedReport
 from app.agent.search_tool import make_search_contents_tool
 from app.agent.source import get_source
@@ -26,8 +26,10 @@ ROUTING_PROMPT = """한국어 보고서 질문을 ReportQuestion 도구 인자�
 직전 대화는 생략된 대상을 복원하는 데 사용하고 query에 회사, 지표와 기간을 포함한다.
 선택 문서의 전체 요약을 요청하면 summarize_report로 분류한다. 문서가 한 편 선택된 경우
 회사나 기간을 재질문하지 말고 사용자가 명시한 필터만 입력한다.
-본문 사실이나 보고서에 공시된 수치·증감률을 묻는 질문은 search_contents,
-관련 문서를 찾아 달라는 요청은 search_reports, 문서 전체 요약은 summarize_report로 분류한다.
+단일 기간의 지표 값 자체를 묻는 질문은 lookup_metric이다. “찾아봐”가 있어도 결과로 금액이나 개수를 요구하면 lookup_metric이다.
+lookup_metric에는 metric_keys와 data_periods를 채운다. 매핑 가능한 지표가 없으면 metric_keys는 비워 둔다.
+회사가 명시됐다면 company에 실적 주체를 채운다. 회사가 생략된 보고서 전체 수치 질문에서는 company를 비워 두면 서버가 발행사 기준 셀을 확인한다.
+본문의 설명이나 공시된 증감률을 묻는 질문은 search_contents, 관련 문서 자체를 찾는 요청은 search_reports다.
 두 기간의 값을 대조하거나 차이·증감률을 직접 구하는 요청은 compare다.
 한 기간의 동일 지표를 여러 자료에서 대조하는 요청은 reconcile이며 target_period는 공통 수치 기간이다.
 같은 기간의 매출액·영업이익으로 영업이익률을 직접 구하면 calculate이며 metric_keys는 operating_margin,
@@ -181,16 +183,7 @@ def run_report_agent(
             asks_reason = re.search(r"이유|원인|요인|왜|배경", question)
             qoq_reason = asks_reason and (plan.comparison_period == "qoq"
                 or re.search(r"(?:직전|전)\s*분기", question))
-            missing = None
-            if (plan.intent == "search_contents" and plan.company and len(plan.metric_keys) == 1
-                    and len(plan.data_periods) == 1 and not asks_reason
-                    and plan.comparison_period == "unspecified"
-                    and not re.search(r"증감률|전년|전\s*분기|비교|예상|전망", question)):
-                missing = find_unreported_metric(plan, report_ids)
-            if missing:
-                raw_answer, source = missing
-                sources = [source]
-            elif sources:
+            if sources:
                 answer_message = model.invoke([
                     SystemMessage(content=SYSTEM_PROMPT + (
                         "\n전 분기 대비 원인 질문에는 해당 분기 쌍에 대한 명시적인 원인만 답한다. "
@@ -208,9 +201,12 @@ def run_report_agent(
                 stop_status = "insufficient_evidence"
                 stop_answer = "검색한 보고서에서 전 분기 대비 변동 원인을 확인할 수 없습니다."
                 raw_answer = ""
-        elif plan.intent in {"compare", "calculate", "reconcile"}:
-            explains_quarters = bool(re.search(r"[1-4]\s*분기.*[1-4]\s*분기|(?:직전|전)\s*분기", question))
-            result = compare_reports(plan, report_ids, explain_period_basis=explains_quarters)
+        elif plan.intent in {"lookup_metric", "compare", "calculate", "reconcile"}:
+            if plan.intent == "lookup_metric":
+                result = lookup_metric(plan, report_ids, selected_reports or [])
+            else:
+                explains_quarters = bool(re.search(r"[1-4]\s*분기.*[1-4]\s*분기|(?:직전|전)\s*분기", question))
+                result = compare_reports(plan, report_ids, explain_period_basis=explains_quarters)
             answer_status = result.status
             stop_status, stop_answer = result.status, result.answer
             raw_answer = result.answer
