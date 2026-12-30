@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.documents.table_recovery import AFFILIATES
+
 Quarter = Annotated[str, Field(pattern=r"^[1-9]\d{3}-Q[1-4]$")]
 Period = Annotated[str, Field(pattern=r"^[1-9]\d{3}(-Q[1-4])?$")]
 PeriodType = Literal["quarter", "annual", "ytd"]
@@ -12,6 +14,12 @@ Metric = Literal[
     "revenue", "operating_profit", "net_income", "net_income_parent",
     "net_income_noncontrolling", "operating_margin", "online_sales_ratio", "store_count",
 ]
+
+COMPANY_ALIASES = {
+    alias.replace(" ", "").casefold(): canonical
+    for short, canonical in {**AFFILIATES, "올리브영": "CJ올리브영", "푸드빌": "CJ푸드빌"}.items()
+    for alias in (short, canonical)
+}
 
 
 @dataclass(frozen=True)
@@ -24,11 +32,11 @@ class ReportQuestion(BaseModel):
     """Identify a report request and extract only conditions supported by the conversation."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    intent: Literal["search_reports", "search_contents", "summarize_report", "compare",
+    intent: Literal["search_reports", "search_contents", "summarize_report", "lookup_metric", "compare",
                     "calculate", "reconcile", "get_source", "clarify", "unsupported"]
     query: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     issuer: str | None = Field(default=None, max_length=100)
-    company: str | None = Field(default=None, max_length=100, description="실적 주체. 비교 시 필수이며 발행사와 같아도 입력한다.")
+    company: str | None = Field(default=None, max_length=100, description="실적 주체. 회사가 명시됐다면 보고서 발행사와 구분해 입력한다.")
     metric_keys: list[Metric] = Field(default_factory=list, max_length=8, description="질문이 지정한 모든 표준 지표. 비교 시 필수.")
     report_periods: list[Quarter] = Field(default_factory=list, max_length=10)
     data_periods: list[Period] = Field(default_factory=list, max_length=10)
@@ -160,13 +168,10 @@ class ReportQuestion(BaseModel):
         """Return a server-owned stop message when inputs are missing or inconsistent."""
         for field in ("issuer", "company"):
             value = getattr(self, field)
-            if field == "company" and value and value.strip() == "올리브영":
-                self.company = "CJ올리브영"
-                continue
-            if field == "company" and value and re.sub(r"\s+", "", value).casefold() in {"enm", "cjenm"}:
-                self.company = "CJ ENM"
-                continue
-            if value and re.sub(r"\s+", "", value).casefold() in {"cj", "cj그룹", "cj주식회사", "(주)cj"}:
+            key = re.sub(r"\s+", "", value or "").casefold()
+            if field == "company" and key in COMPANY_ALIASES:
+                self.company = COMPANY_ALIASES[key]
+            elif key in {"cj", "cj그룹", "cj주식회사", "(주)cj"}:
                 setattr(self, field, "CJ")
         if self.intent == "clarify":
             return "needs_clarification", "어느 회사의 어떤 지표와 실적 기간을 확인할까요?"
