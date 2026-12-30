@@ -8,6 +8,8 @@
 
 로컬 단일 사용자 MVP로 기획, 데이터 모델링, 백엔드, 화면, 인수 테스트를 직접 구현했습니다. 검증에는 CJ 분기 경영실적 자료를 사용했습니다.
 
+> 공개 IR 자료를 사용한 비공식 개인 프로젝트입니다. CJ그룹과 제휴하거나 공식 서비스를 제공하지 않습니다. 추출·분석 결과에 오류가 있을 수 있으므로 투자 판단에 사용하지 마세요.
+
 ## 2. 주요 기능
 
 | 기능 | 화면에서 할 수 있는 일 |
@@ -47,14 +49,26 @@ flowchart LR
     Ingest --> Files["로컬 PDF와 버전별 JSON"]
     Ingest --> DB[("PostgreSQL · pgvector")]
     API --> Agent["LangChain 에이전트"]
-    Agent --> Luna["GPT Luna"]
-    Agent --> Tools["검색 · 비교 · 계산 · 출처 조회"]
-    Agent --> RAG["보고서 근거 검색"]
-    Tools --> DB
-    Tools --> Files
+    Agent --> Intent["GPT Luna · 질문 구조화"]
+    Intent --> Keyword["키워드 검색"]
+    Intent --> Vector["벡터 검색"]
+    DB --> Keyword
+    DB --> Vector
+    Keyword --> Rank["검색 순위 결합 · RRF"]
+    Vector --> Rank
+    Rank --> Answer["GPT Luna · 근거 기반 답변"]
+    Intent --> Cells["기간·집계 기준에 맞는 재무 셀 조회"]
+    DB --> Cells
+    Cells --> Calc["Python Decimal · 증감 계산"]
+    Answer --> Result["답변과 출처"]
+    Calc --> Result
+    Result --> Source["원문 페이지·셀 조회"]
+    Files --> Source
 ```
 
-GPT Luna는 질문을 구조화하고 근거를 바탕으로 답변을 생성합니다. 재무 비교는 서버가 PostgreSQL에서 기간·집계 기준이 일치하는 셀을 선택해 Python `Decimal`로 계산합니다. 원문의 미제공 기호, 추출 오류, 실제 0을 구분하며, 적자 전환 등의 경우에는 증감률 생략 이유를 표시합니다.
+질의응답에는 RAG를 사용합니다. 키워드 검색은 지표명처럼 원문에 그대로 나오는 표현을 찾고, 벡터 검색은 질문과 원문의 표현이 다른 경우를 보완합니다. 두 검색의 순위를 RRF(Reciprocal Rank Fusion)로 결합하고, GPT Luna가 검색된 근거를 바탕으로 답변을 작성합니다.
+
+재무 비교는 PostgreSQL에서 기간과 집계 기준이 일치하는 셀을 골라 Python `Decimal`로 계산합니다. 업로드 후 검토·확정을 거친 문서가 검색 대상이 됩니다. 원문의 미제공 기호, 추출 오류, 실제 0을 구분하며, 증감률을 계산할 수 없는 경우에는 이유를 표시합니다.
 
 | 영역 | 기술 |
 | --- | --- |
@@ -79,13 +93,16 @@ Copy-Item .env.example .env
 
 ### 4.2 PostgreSQL 초기화
 
-새 프로젝트 DB를 설정할 때 PostgreSQL 관리자 계정으로 접속합니다. 아래 예시는 로컬 관리자 계정 이름이 `postgres`인 경우입니다.
+새 프로젝트 DB를 설정할 때 PostgreSQL 관리자 계정으로 접속합니다. 아래 예시는 로컬 관리자 계정 이름이 `postgres`인 경우입니다. `psql`을 찾을 수 없으면 `$reportPsql`에 PostgreSQL 설치 폴더의 `bin\psql.exe` 경로를 지정하세요.
 
 ```powershell
-psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -W
+$reportPsql = 'psql.exe'
+# PATH에 psql이 없으면 아래 예시를 설치 버전에 맞춰 사용합니다.
+# $reportPsql = 'C:\Program Files\PostgreSQL\18\bin\psql.exe'
+& $reportPsql -h 127.0.0.1 -p 5432 -U postgres -d postgres -W
 ```
 
-psql 프롬프트에서 아래를 실행합니다. `\password`에서 앱 계정의 암호를 설정한 뒤 `\q`로 PowerShell에 돌아옵니다.
+psql 프롬프트에서 아래를 실행합니다. 앱 계정을 처음 만들 때 `\password`에서 암호를 설정합니다. 같은 이름의 앱 계정이 이미 있으면 기존 계정과 암호를 사용합니다. `\q`로 PowerShell에 돌아옵니다.
 
 ```text
 CREATE ROLE personal_report_agent_app LOGIN;
@@ -97,7 +114,7 @@ CREATE DATABASE personal_report_agent;
 저장소 루트에서 **빈 프로젝트 DB에 한 번** 적용합니다. 기존에 앱 계정이 있으면 해당 계정을 사용하고, 이미 적용한 마이그레이션은 건너뜁니다.
 
 ```powershell
-psql -h 127.0.0.1 -p 5432 -U postgres -d personal_report_agent -W `
+& $reportPsql -h 127.0.0.1 -p 5432 -U postgres -d personal_report_agent -W `
   -v ON_ERROR_STOP=1 --single-transaction `
   -c "CREATE EXTENSION IF NOT EXISTS vector;" `
   -f app/storage/migrations/001_reports_jobs.sql `
@@ -124,6 +141,8 @@ psql -h 127.0.0.1 -p 5432 -U postgres -d personal_report_agent -W `
 
 `.env`는 로컬에 보관합니다. `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` 관리자 설정은 일부 pytest의 임시 DB 준비에 사용됩니다. 앱 서버는 `DATABASE_URL`로 접속합니다.
 
+`LLM_BASE_URL`과 `LLM_API_KEY`를 비워 두어도 서버 기동, PDF 등록·확정, 키워드 검색을 사용할 수 있습니다. 대화와 요약에는 GPT Luna 설정이 필요합니다.
+
 벡터 검색을 사용하려면 고정된 임베딩 모델을 최초 한 번 내려받아 로컬 캐시에 준비합니다.
 
 ```powershell
@@ -144,19 +163,35 @@ psql -h 127.0.0.1 -p 5432 -U postgres -d personal_report_agent -W `
 1. [CJ그룹 IR 자료실](https://www.cj.net/cj-introduction/ir/archive/)에서 2025년 3분기와 4분기 국문 경영실적 PDF를 준비합니다. 공개 저장소에는 검증용 PDF가 포함되어 있지 않습니다.
 2. 화면에서 PDF를 업로드하고 **확정 및 색인**을 누릅니다. 문서 보관함에 **검색 가능**으로 표시되면 분석할 수 있습니다.
 3. PDF 한 편을 선택해 **선택 보고서 요약**을 누르거나, 두 편을 선택하고 **“실적 차이 얼마야?”**라고 질문합니다.
-4. 답변의 근거를 펼쳐 **계산 근거**와 **원문 PDF 열기**를 확인합니다.
+4. 답변의 **계산 근거**를 펼칩니다. 같은 대화에서 `출처 [2] 원문을 보여줘.`처럼 답변에 표시된 출처 번호로 후속 질문을 보낸 뒤, **원문 PDF 열기**로 해당 쪽을 확인합니다.
 
 ## 5. 검증 결과와 범위
 
-| 인수 테스트 | 최신 결과 |
-| --- | ---: |
-| 브라우저 시나리오 (BR) | 4/4 |
-| 자연어 비교 (NL) | 5/5 |
-| 공식 인수 테스트 (AT) | 10/10 |
-| 실데이터 경계 (RD) | 2/2 |
-| 합계 | **21/21** |
+| 인수 테스트 | 그룹별 첫 실행 | 그룹별 최종 판정 |
+| --- | ---: | ---: |
+| 브라우저 시나리오 (BR) | 4/4 | 4/4 |
+| 자연어 비교 (NL) | 1/5 | 5/5 |
+| 공식 인수 테스트 (AT) | 4/10 | 10/10 |
+| 실데이터 경계 (RD) | 2/2 | 2/2 |
+| 합계 | **11/21** | **21/21** |
 
-인수 테스트 케이스 v1.1의 결과입니다. 실제 PostgreSQL·GPT Luna 연동과 독립 계산 시험을 포함합니다. 설계 문서의 별도 30문항 평가와 업무 시간 절감 측정은 이 집계 범위 밖입니다. [인수 테스트 케이스](docs/MVP-인수-테스트-케이스.md) · [검증 결과 및 롤백 기록](report/mvp-acceptance-results.md)
+**21/21은 인수 테스트 v1.1의 고정 시나리오에서 각 그룹의 최종 결과를 합산한 값입니다.** NL과 AT는 첫 실패를 보완하고 같은 질문으로 재시험했습니다. 첫 실행 열은 그룹별 첫 결과를 모은 값이며, 한 시점에 전체를 실행한 결과는 아닙니다. 실제 PostgreSQL·GPT Luna 연동과 독립 계산 시험을 포함합니다. 처음 보는 질문에 대한 일반화 평가는 수행하지 않았습니다. 별도 30문항 평가, 검색 방식별 순위 품질 측정, 업무 시간 절감 측정은 이 집계 범위 밖입니다. [인수 테스트 케이스](docs/MVP-인수-테스트-케이스.md) · [최종 판정 및 롤백 기록](report/mvp-acceptance-results.md#실데이터-경계-테스트-첫-실행)
+
+**실패와 보완 사례(AT-09)**
+
+CJ ENM 실적은 원문에서 영업이익 **−304억 원 → 353억 원**을 확인할 수 있었지만, 표가 재무 셀로 추출되지 않아 계산을 보류했습니다. 계열사 실적 표를 복구해 재시험한 뒤, 두 수치의 출처와 함께 **+657억 원·흑자 전환**을 표시하고 증감률 연산을 생략하는 것을 확인했습니다. [AT-09 재시험 결과](report/mvp-acceptance-results.md#공식-인수-테스트-재시험)
+
+**지원 범위와 실행 검증**
+
+텍스트 기반 PDF의 본문과 표를 처리하며, CJ 경영실적 보고서 양식을 중심으로 검증했습니다.
+
+- **초기 양식(RPT-001~003)**은 표 기반 비교에 제약이 있습니다. 2023년 3·4분기 문서는 정규화된 표 셀이 없었고, 2024년 1분기 문서는 일부 셀만 정규화됐으며 실적 기간을 자동으로 확정하지 못했습니다.
+- **2025년 4분기 보고서(RPT-010)**의 CJ ENM 영업이익은 정규화된 당기 셀이 없어 구조화된 실적 비교에 사용할 수 없습니다.
+- **스캔 PDF OCR과 복잡한 병합 표**는 후속 범위입니다.
+
+Windows에서 GitHub `dev`를 새 폴더에 클론해 가상환경 설치, 빈 PostgreSQL DB 초기화, 서버 기동을 확인했습니다. 기존 앱 계정과 GPT Luna 설정을 사용해 브라우저에서 PDF 등록·색인, 하이브리드 검색, 분기 비교, 후속 질문으로 원문 PDF를 여는 단계까지 확인했습니다.
+
+별도의 새 클론(`dev` `1315400`)에서 GPT Luna 키 없이도 기동과 DB 준비 상태를 확인했습니다. 임베딩 캐시를 비우고 네트워크 다운로드를 끈 상태에서 브라우저로 2025년 4분기 보고서를 등록·확정했습니다. 본문·표 청크 126개를 색인했고, 검색 결과 8쪽과 키워드 검색 모드를 확인했습니다. 시험용 DB와 저장소는 정리했습니다.
 
 기본 테스트 실행
 
